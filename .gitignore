@@ -4,3 +4,4 @@ graph-out/
 *.wasm
 .DS_Store
 .pi/
+/evaluation/artifacts/

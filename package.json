@@ -20,6 +20,13 @@
   ],
   "author": "Patrick Weppelmann",
   "license": "MIT",
+  "files": [
+    "index.ts",
+    "src/",
+    "assets/",
+    "how-it-works.png",
+    "screenshot.png"
+  ],
   "type": "module",
   "engines": {
     "node": ">=26.0.0"
@@ -42,8 +49,8 @@
   },
   "dependencies": {
     "@sengac/tree-sitter-kotlin": "0.4.6",
-    "npm-check-updates": "file:vendor/npm-check-updates",
     "tree-sitter": "^0.21.1",
+    "tree-sitter-c": "0.23.2",
     "tree-sitter-bash": "^0.21.0",
     "tree-sitter-c-sharp": "^0.21.3",
     "tree-sitter-cpp": "^0.23.4",
@@ -65,8 +72,7 @@
     "@sengac/tree-sitter-kotlin": {
       "npm-check-updates": "$npm-check-updates"
     },
-    "@earendil-works/pi-ai": "1.2.0",
-    "tree-sitter-c": "0.23.2"
+    "@earendil-works/pi-ai": "1.2.0"
   },
   "publishConfig": {
     "access": "public"
@@ -76,6 +82,7 @@
     "@earendil-works/pi-coding-agent": "1.2.0",
     "@modelcontextprotocol/sdk": "1.25.2",
     "@types/node": "22.19.19",
+    "npm-check-updates": "file:vendor/npm-check-updates",
     "semantic-release": "^25.0.0",
     "typebox": "1.3.27",
     "typescript": "5.9.3"
