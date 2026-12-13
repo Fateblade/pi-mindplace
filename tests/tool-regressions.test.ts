@@ -1,9 +1,10 @@
 import { afterEach, describe, it } from "node:test";
+import { spawnSync } from "node:child_process";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
 import { strict as assert } from "node:assert";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, statSync, utimesSync, readFileSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { join, relative, resolve } from "node:path";
 import extension from "../index.ts";
 import { MindplaceQueryTool } from "../src/tools/mindplace-query.ts";
 import { MindplaceExplainTool } from "../src/tools/mindplace-explain.ts";
@@ -16,6 +17,8 @@ import type { ExtractionResult } from "../src/types.ts";
 const mp2Eval: any = await import("../scripts/mp2-eval.mjs");
 // @ts-expect-error Standalone SDK adapter is exercised with an injected fake SDK, never the real registry/auth/transport.
 const mp2Adapter: any = await import("../scripts/mp2-pi-sdk-adapter.mjs");
+// @ts-expect-error Standalone schema validator used to verify whitelist-only diagnostics.
+const mp2Diagnostics: any = await import("../scripts/mp2-adapter-diagnostics.mjs");
 
 const roots: string[] = [];
 function root(): string { const path = mkdtempSync(join(tmpdir(), "mindplace-tools-")); roots.push(path); return path; }
@@ -34,7 +37,7 @@ const stubTool = (name: string) => ({ name, parameters: { properties: {} }, exec
 function fakeAdapterDependencies({ estimate = 20, blockAfterTools = false, exhaustOutput = false, noUsage = false }: { estimate?: number; blockAfterTools?: boolean; exhaustOutput?: boolean; noUsage?: boolean } = {}): any {
  const state: any = { sessions: [], runtimes: [], authLookups: 0, prompts: 0, providerCalls: 0 };
  const Type = { Object: (x: unknown) => x, Optional: (x: unknown) => x, String: (x: unknown) => x, Number: (x: unknown) => x, Boolean: (x: unknown) => x };
- class DefaultResourceLoader { options: any; constructor(options: any) { this.options = options; } }
+ class DefaultResourceLoader { options: any; reloads = 0; constructor(options: any) { this.options = options; } async reload() { this.reloads++; } }
  const deps = {
   Type, DefaultResourceLoader, estimateTokens: (message: any) => { assert.equal(typeof message?.role, "string", "Pi estimateTokens takes one AgentMessage, not an array"); return estimate; },
   ModelRuntime: { async create(options: any) { state.runtimes.push(options); return { getModel(provider: string, id: string) { assert.equal(provider, "github-copilot"); assert.equal(id, "gpt-6-luna"); return { provider, id, maxTokens: 128000 }; } }; } },
@@ -45,6 +48,7 @@ function fakeAdapterDependencies({ estimate = 20, blockAfterTools = false, exhau
    const agent: any = { abort() { sessionState.aborted++; }, beforeToolCall: undefined, prepareRequest: undefined, transformContext: undefined };
    const session: any = {
     agent, getActiveToolNames: () => options.tools,
+    model: options.model, thinkingLevel: options.thinkingLevel, systemPrompt: `base\n${options.resourceLoader.options.systemPrompt}`,
     subscribe(listener: any) { sessionState.listener = listener; return () => { sessionState.listener = undefined; }; },
     async prompt(text: string, promptOptions: any) {
      state.prompts++; assert.equal(text, "Trace the call chain."); assert.equal(promptOptions.expandPromptTemplates, false);
@@ -85,11 +89,106 @@ const ctx = (cwd: string) => ({ cwd }) as any;
 function textOf(result: AgentToolResult<unknown>): string { const first = result.content[0]; if (first?.type !== "text") throw new Error("expected text content"); return first.text; }
 
 describe("offline Pi SDK 1.2.0 Luna adapter conformance", () => {
+ it("reports safe stage diagnostics while preserving rejection semantics", async () => {
+  const base = root();
+  const f = fakeAdapterDependencies(); f.deps.ModelRuntime.create = async () => { throw new Error("SECRET-SENTINEL"); };
+  let diagnostic: any; await assert.rejects(mp2Adapter.executeAdapterRequest(mp2Request("map_only", base), f.deps, (value: any) => { diagnostic = value; }));
+  assert.deepEqual(diagnostic, { schemaVersion: 1, stage: "runtime_creation", code: "runtime_creation_failed", promptEntered: false });
+  assert.equal(JSON.stringify(diagnostic).includes("SECRET-SENTINEL"), false);
+  assert.equal(mp2Diagnostics.validateAdapterDiagnostic({ ...diagnostic, secret: "SECRET-SENTINEL" }), undefined);
+  assert.equal(mp2Diagnostics.validateAdapterDiagnostic({ ...diagnostic, promptEntered: true, stage: "runtime_creation" }), undefined);
+  const later = fakeAdapterDependencies(); later.deps.createAgentSession = async () => { throw new Error("private"); };
+  diagnostic = undefined; await assert.rejects(mp2Adapter.executeAdapterRequest(mp2Request("map_only", base), later.deps, (value: any) => { diagnostic = value; }));
+  assert.equal(diagnostic.stage, "session_creation"); assert.equal(diagnostic.promptEntered, false);
+  const prompt = fakeAdapterDependencies(); prompt.deps.createAgentSession = async (options: any) => { const result = await fakeAdapterDependencies().deps.createAgentSession(options); result.session.prompt = async () => { throw new Error("private prompt"); }; return result; };
+  diagnostic = undefined; await assert.rejects(mp2Adapter.executeAdapterRequest(mp2Request("map_only", base), prompt.deps, (value: any) => { diagnostic = value; }));
+  assert.equal(diagnostic.stage, "prompt_entry"); assert.equal(diagnostic.promptEntered, true);
+ });
+ it("identifies injected failures across startup and distinguishes prompt failures from collection failures", async () => {
+  const secret = "PRIVATE-EXCEPTION-SENTINEL";
+  const fail = () => { throw new Error(secret); };
+  const withSession = (fake: any, mutate: any) => { const create = fake.deps.createAgentSession; fake.deps.createAgentSession = async (options: any) => { const result = await create(options); mutate(result.session); return result; }; };
+  const cases: Array<[string, (fake: any, request: any) => void]> = [
+   ["request_validation", (_f, r) => { r.protocol = "invalid"; }],
+   ["credential_store", (f, r) => { r.provider = "openai"; r.model = "gpt-6.1-sol"; r.settings = { ...mp2Adapter.profileFor(r.provider, r.model).settings }; r.subscriptionAuthPath = join(root(), "fake-auth.json"); f.deps.AuthStorage = { create: fail }; }],
+   ["runtime_creation", f => { f.deps.ModelRuntime.create = fail; }],
+   ["oauth_verification", (f, r) => { r.provider = "openai"; r.model = "gpt-6.1-sol"; r.settings = { ...mp2Adapter.profileFor(r.provider, r.model).settings }; r.subscriptionAuthPath = join(root(), "fake-auth.json"); f.deps.AuthStorage = { create: () => ({ list: fail }) }; }],
+   ["model_lookup", f => { f.deps.ModelRuntime.create = async () => ({ getModel: fail }); }],
+   ["resource_initialization", f => { f.deps.DefaultResourceLoader = class { async reload() { fail(); } }; }],
+   ["tool_construction", f => { f.deps.Type.Object = fail; }],
+   ["session_creation", f => { f.deps.createAgentSession = fail; }],
+   ["active_tool_configuration", f => withSession(f, (s: any) => { s.getActiveToolNames = () => []; })],
+   ["model_system_prompt_configuration", f => withSession(f, (s: any) => { s.systemPrompt = "missing map"; })],
+   ["prompt_entry", f => withSession(f, (s: any) => { s.prompt = fail; })],
+   ["result_collection", f => withSession(f, (s: any) => { s.getLastAssistantText = fail; })],
+  ];
+  for (const [stage, inject] of cases) {
+   const fake = fakeAdapterDependencies(); const request = mp2Request("map_only", root()); inject(fake, request);
+   let diagnostic: any;
+   await assert.rejects(mp2Adapter.executeAdapterRequest(request, fake.deps, (d: any) => { diagnostic = d; }), () => true, stage);
+   assert.deepEqual(diagnostic, { schemaVersion: 1, stage, code: mp2Diagnostics.DIAGNOSTIC_STAGE_CODES[stage], promptEntered: ["prompt_entry", "result_collection"].includes(stage) });
+   assert.ok(!JSON.stringify(diagnostic).includes(secret));
+  }
+ });
+
+ it("rejects malformed, inconsistent, extra-field and log-contaminated diagnostics", () => {
+  const valid = { schemaVersion: 1, stage: "runtime_creation", code: "runtime_creation_failed", promptEntered: false };
+  assert.deepEqual(mp2Diagnostics.parseAdapterDiagnosticOutput(JSON.stringify(valid)), valid);
+  for (const value of [null, [], {}, { ...valid, schemaVersion: 2 }, { ...valid, stage: "SECRET" }, { ...valid, code: "SECRET" }, { ...valid, code: "prompt_failed" }, { ...valid, promptEntered: true }, { ...valid, secret: "SECRET" }]) {
+   assert.equal(mp2Diagnostics.parseAdapterDiagnosticOutput(JSON.stringify(value)), undefined);
+  }
+  for (const text of ["invalid SECRET", `log\n${JSON.stringify(valid)}`, " ".repeat(4097), undefined]) assert.equal(mp2Diagnostics.parseAdapterDiagnosticOutput(text), undefined);
+ });
+
+ it("CLI malformed input emits only a safe diagnostic before dependency/auth loading", () => {
+  const child = spawnSync(process.execPath, [resolve("scripts/mp2-pi-sdk-adapter.mjs")], { input: "PRIVATE-INVALID-JSON", encoding: "utf8", timeout: 10000 });
+  assert.equal(child.status, 2); assert.equal(child.stderr, "");
+  assert.deepEqual(JSON.parse(child.stdout), { schemaVersion: 1, stage: "request_validation", code: "invalid_request", promptEntered: false });
+ });
+
+ it("real SDK accepts approved low thinking and rejects obsolete off settings with provider execution blocked", () => {
+  const child = spawnSync(process.execPath, [resolve("scripts/mp2-offline-startup-probe.mjs")], { encoding: "utf8", timeout: 150000 });
+  assert.equal(child.status, 0, "offline startup must accept low and reject obsolete off settings");
+  const report = JSON.parse(child.stdout);
+  assert.equal(report.offlineOnly, true); assert.equal(report.syntheticCredentialsOnly, true);
+  assert.equal(report.originalArtifactsUnchanged, true); assert.equal(report.characterizationPassed, true);
+  assert.equal(report.requestedThinkingLevel, "low"); assert.equal(report.attempts.length, 4);
+  for (const attempt of report.attempts) {
+   assert.equal(attempt.boundaryVerified, true); assert.equal(attempt.expectedOutcomeObserved, true);
+   if (attempt.mode === "approved-settings") {
+    assert.equal(attempt.session.providerMatches, true); assert.equal(attempt.session.modelMatches, true); assert.equal(attempt.session.mapPresent, true);
+    assert.equal(attempt.session.thinkingLevel, "low"); assert.equal(attempt.diagnostic.code, "prompt_failed");
+    assert.equal(attempt.diagnostic.promptEntered, true); assert.equal(attempt.sdkPromptBlocked, true);
+   } else {
+    assert.equal(attempt.session, null); assert.equal(attempt.diagnostic.code, "invalid_request");
+    assert.equal(attempt.diagnostic.promptEntered, false); assert.equal(attempt.sdkPromptBlocked, false);
+   }
+  }
+ });
+
+ it("persists only validated failure diagnostics from a canned child process, never stderr or raw output", async () => {
+  const valid = { schemaVersion: 1, stage: "session_creation", code: "session_creation_failed", promptEntered: false };
+  for (const diagnostic of [valid, { ...valid, secret: "PRIVATE-OUTPUT-SENTINEL" }]) {
+   const base = root(); const entry = join(base, "canned-failure.mjs");
+   writeFileSync(entry, `process.stdin.resume(); process.stdin.on('end', () => { process.stdout.write(${JSON.stringify(JSON.stringify(diagnostic))}); process.stderr.write('PRIVATE-STDERR-SENTINEL'); process.exitCode = 2; });`);
+   const manifestPath = resolve("evaluation/smoke-task-manifest.json");
+   const approval = { ...mp2Eval.approvalInputs(manifestPath), schemaVersion: 1, approved: true, approvedBy: "offline canned child test", approvedAt: new Date().toISOString(), adapterCommand: process.execPath, adapterArgs: [entry], adapterEntry: entry, adapterEntrySha256: mp2Eval.sha256(readFileSync(entry)) };
+   const approvalPath = join(base, "approval.json"); writeFileSync(approvalPath, JSON.stringify(approval));
+   const outputDirectory = join(base, "results");
+   const result = await mp2Eval.runApprovedEvaluation({ manifestPath, outputDirectory, approvalPath, adapterCommand: process.execPath, adapterArgs: [entry] });
+   for (const row of result.results) { assert.deepEqual(row.failures, ["adapter exited 2"]); assert.deepEqual(row.metrics.adapterDiagnostic, "secret" in diagnostic ? undefined : valid); }
+   for (const name of ["results.json", "run-provenance.json", "blind-score-sheet.json", "scoring-key.sealed.json"]) {
+    const text = readFileSync(join(outputDirectory, name), "utf8"); assert.ok(!text.includes("PRIVATE-STDERR-SENTINEL") && !text.includes("PRIVATE-OUTPUT-SENTINEL"));
+   }
+  }
+ });
+
  it("uses fresh fake SDK sessions, identical task/map/settings, strict arm allowlists, and Pi usage events", async () => {
   const base = root(); const map = mp2Request("map_only", base); const graph = mp2Request("graph_optional", base);
   const { deps, state } = fakeAdapterDependencies();
   const mapResult = await mp2Adapter.executeAdapterRequest(map, deps);
   const graphResult = await mp2Adapter.executeAdapterRequest(graph, deps);
+  assert.equal(graphResult.provider, mapResult.provider);
   assert.equal(state.sessions.length, 2); assert.notEqual(state.sessions[0], state.sessions[1]);
   assert.equal(state.prompts, 2); assert.equal(state.authLookups, 0);
   assert.ok(state.runtimes.every((item: any) => item.allowModelNetwork === false && item.refreshOnCreate === false && item.modelsPath === null));
@@ -133,6 +232,21 @@ describe("offline Pi SDK 1.2.0 Luna adapter conformance", () => {
   assert.equal(outFake.state.sessions[0].aborted, 1);
   assert.equal(outResult.usage.outputTokens, 2048);
   // Static note: Pi 1.2 agent-loop calls these hooks then the provider unconditionally, so the hooks throw; the real Agent loop is not launched here.
+ });
+
+ it("records failed assistant responses without serializing private provider error text", async () => {
+  const fake = fakeAdapterDependencies(); const create = fake.deps.createAgentSession;
+  fake.deps.createAgentSession = async (options: any) => {
+   const result = await create(options); const prompt = result.session.prompt;
+   result.session.prompt = async (...args: any[]) => {
+    await prompt(...args);
+    fake.state.sessions.at(-1).listener?.({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "PRIVATE-AUTH-ERROR-SENTINEL" } });
+   };
+   return result;
+  };
+  const result = await mp2Adapter.executeAdapterRequest(mp2Request("map_only", root()), fake.deps);
+  assert.equal(result.usage.assistantFailure, "error");
+  assert.ok(!JSON.stringify(result).includes("PRIVATE-AUTH-ERROR-SENTINEL"));
  });
 
  it("reports missing usage/durations as null (never fabricated zero) and truthful legitimate zero usage", async () => {
@@ -370,6 +484,181 @@ describe("tool root and explanation regressions", () => {
   writeFileSync(entry, "// tampered after approval\n");
   assert.throws(() => mp2Eval.verifyApproval({ manifestBytes, manifest, approval: pinned, adapterCommand: "node", adapterArgs: [entry] }), /Adapter entry file hash mismatch/);
  });
+ describe("OpenAI subscription profile (gpt-6.1-sol)", () => {
+  const SECRET = "FAKE-SECRET-TOKEN-DO-NOT-LOG";
+  const oauth = () => ({ type: "oauth", access: SECRET, refresh: `${SECRET}-r`, expires: 1 });
+  function fakeInner(data: Record<string, any>) {
+   const calls: string[] = [];
+   const inner = {
+    async read() { calls.push("read"); throw new Error("read() must never be used: it resolves api_key commands"); },
+    async list() { calls.push("list"); return Object.entries(data).map(([providerId, c]) => ({ providerId, type: c.type })); },
+    async modify(id: string, fn: any) { calls.push(`modify:${id}`); const next = await fn(data[id]); if (next !== undefined) data[id] = next; return next === undefined ? data[id] : next; },
+    async delete() { calls.push("delete"); },
+   };
+   return { inner, calls, data };
+  }
+  function openaiRequest(base: string, extra: any = {}): any { return { ...mp2Request("map_only", base), provider: "openai", model: "gpt-6.1-sol", settings: { ...mp2Adapter.profileFor("openai", "gpt-6.1-sol").settings }, subscriptionAuthPath: join(base, "approved-auth.json"), ...extra }; }
+  function openaiDeps(data: Record<string, any>, runtimeFlags: any = {}) {
+   const fake = fakeAdapterDependencies(); const inner = fakeInner(data); const created: string[] = [];
+   fake.deps.AuthStorage = { create(path: string) { created.push(path); return inner.inner; } };
+   fake.deps.ModelRuntime = { async create(options: any) {
+    fake.state.runtimes.push(options);
+    let refreshed = false;
+    return { getModel: (provider: string, id: string) => ({ provider, id, api: "openai-responses", maxTokens: 128000 }),
+     async refresh(refreshOptions: any) { assert.deepEqual(refreshOptions, { allowNetwork: false, providers: ["openai"] }); fake.state.authRefreshes = (fake.state.authRefreshes ?? 0) + 1; refreshed = true; return { aborted: runtimeFlags.refreshAborted ?? false, errors: runtimeFlags.refreshError ? new Map([["openai", new Error("fake refresh failure")]]) : new Map() }; },
+     isUsingSubscription: () => refreshed && (runtimeFlags.subscription ?? true), isUsingOAuth: () => refreshed && (runtimeFlags.oauth ?? true), checkAuth: async () => ({ type: runtimeFlags.checkType ?? "oauth", source: "OAuth" }), getProviderAuthStatus: () => ({ configured: refreshed, source: "OAuth", token: SECRET }) };
+   } };
+   return { ...fake, inner, created };
+  }
+  it("restricts the credential store to openai OAuth without calling read() or touching other providers", async () => {
+   const { inner, calls, data } = fakeInner({ openai: oauth(), "github-copilot": { type: "oauth", access: "other", refresh: "other", expires: 1 }, anthropic: { type: "api_key", key: "!echo leak" } });
+   const store = mp2Adapter.createRestrictedOAuthStore(inner, "openai");
+   assert.deepEqual(await store.list(), [{ providerId: "openai", type: "oauth" }]);
+   assert.equal((await store.read("openai")).access, SECRET);
+   assert.equal(await store.read("anthropic"), undefined);
+   assert.ok(!calls.includes("read") && !calls.includes("modify:anthropic") && !calls.includes("modify:github-copilot"));
+   await assert.rejects(store.modify("anthropic", async (c: any) => c), /not permitted/);
+   await assert.rejects(store.delete("openai"), /disabled/);
+   assert.ok(!calls.includes("delete"));
+   // normal refresh: same locked inner store, persisted OAuth, other providers untouched
+   const refreshed = { ...oauth(), access: "NEW-FAKE-ACCESS" };
+   assert.equal((await store.modify("openai", async (c: any) => { assert.equal(c.type, "oauth"); return refreshed; })).access, "NEW-FAKE-ACCESS");
+   assert.equal(data.openai.access, "NEW-FAKE-ACCESS"); assert.equal(data.anthropic.key, "!echo leak");
+   await store.modify("openai", async () => undefined); assert.ok(data.openai, "returning undefined must not delete");
+   await assert.rejects(store.modify("openai", async () => ({ type: "api_key", key: "x" })), /not OAuth/);
+   assert.equal(data.openai.access, "NEW-FAKE-ACCESS");
+   const bad = mp2Adapter.createRestrictedOAuthStore(fakeInner({ openai: { type: "api_key", key: "!cmd" } }).inner, "openai");
+   await assert.rejects(bad.read("openai"), /not OAuth/); await assert.rejects(bad.modify("openai", async (c: any) => c), /not OAuth/);
+   const missing = mp2Adapter.createRestrictedOAuthStore(fakeInner({}).inner, "openai");
+   assert.equal(await missing.read("openai"), undefined); await assert.rejects(missing.modify("openai", async (c: any) => c), /no openai OAuth/);
+  });
+  it("runs exact openai/gpt-6.1-sol with the restricted store, isolated runtime options, and no secrets in output", async () => {
+   const base = root(); const fake = openaiDeps({ openai: oauth(), other: oauth() });
+   const request = openaiRequest(base);
+   const result = await mp2Adapter.executeAdapterRequest(request, fake.deps);
+   assert.equal(result.provider, "openai"); assert.equal(result.model, "gpt-6.1-sol"); assert.equal(result.adapterVersion, "mp2-pi-sdk-sol-openai-oauth-1.1.0");
+   assert.deepEqual(result.settings, { contextEstimateTokens: 16000, maxOutputTokens: 2048, ordinaryToolCalls: 32, graphToolCalls: 16, timeLimitSeconds: 600, thinkingLevel: "low" });
+   assert.notEqual(result.adapterVersion, mp2Adapter.ADAPTER_VERSION);
+   assert.deepEqual(fake.created, [request.subscriptionAuthPath]);
+   assert.equal(fake.state.authRefreshes, 1, "populate the pinned SDK's initially empty auth snapshot with an OpenAI-only local refresh");
+   const options = fake.state.runtimes[0];
+   assert.equal(options.modelsPath, null); assert.equal(options.allowModelNetwork, false); assert.equal(options.refreshOnCreate, false);
+   assert.equal(options.authPath, join(base, "home", "auth.json")); assert.notEqual(options.credentials, fake.inner.inner);
+   assert.deepEqual(await options.credentials.list(), [{ providerId: "openai", type: "oauth" }]);
+   await options.credentials.modify("openai", async (c: any) => ({ ...c, access: "REFRESHED" }));
+   assert.equal(fake.inner.data.openai.access, "REFRESHED", "refresh delegates to the same locked store");
+   assert.deepEqual(result.authentication, { type: "oauth", subscription: true, checkSource: "OAuth", statusConfigured: true, statusSource: "OAuth" });
+   const serialized = JSON.stringify(result); assert.ok(!serialized.includes(SECRET) && !serialized.includes(request.subscriptionAuthPath));
+   assert.equal(fake.state.sessions[0].options.thinkingLevel, "low"); assert.equal(fake.state.sessions[0].options.model.maxTokens, 2048);
+   assert.equal(fake.state.sessions[0].options.settingsManager.settings.defaultThinkingLevel, "low");
+   assert.equal(fake.state.sessions[0].options.resourceLoader.reloads, 1);
+   assert.ok(!fake.state.sessions[0].options.noTools === false);
+  });
+  it("enforces profile-specific thinking: OpenAI requires low; Copilot requires off; rejected before any session", async () => {
+   for (const level of ["off", "high", "minimal", undefined]) {
+    const fake = openaiDeps({ openai: oauth() }); const request = openaiRequest(root()); request.settings = { ...request.settings, thinkingLevel: level };
+    await assert.rejects(mp2Adapter.executeAdapterRequest(request, fake.deps), /frozen supported settings/, String(level));
+    assert.equal(fake.state.sessions.length, 0); assert.equal(fake.state.runtimes.length, 0); assert.equal(fake.state.providerCalls, 0);
+   }
+   for (const level of ["low", "high"]) {
+    const copilot = fakeAdapterDependencies(); const request = mp2Request("map_only", root()); request.settings = { ...request.settings, thinkingLevel: level };
+    await assert.rejects(mp2Adapter.executeAdapterRequest(request, copilot.deps), /frozen supported settings/);
+    assert.equal(copilot.state.sessions.length, 0);
+   }
+   const copilot = fakeAdapterDependencies(); await mp2Adapter.executeAdapterRequest(mp2Request("map_only", root()), copilot.deps);
+   assert.equal(copilot.state.sessions[0].options.thinkingLevel, "off");
+   assert.equal(mp2Adapter.profileFor("github-copilot", "gpt-6-luna").settings.thinkingLevel, "off"); assert.equal(mp2Adapter.COMMON_LIMITS.thinkingLevel, "off");
+   assert.ok(Object.isFrozen(mp2Adapter.profileFor("openai", "gpt-6.1-sol").settings));
+  });
+  it("fails closed before any session for missing/non-OAuth credentials, non-subscription runtime, or bad path", async () => {
+   const cases: Array<[string, Record<string, any>, any, any, RegExp]> = [
+    ["missing credential", {}, {}, {}, /no stored openai OAuth/],
+    ["api key credential", { openai: { type: "api_key", key: "!cmd" } }, {}, {}, /no stored openai OAuth/],
+    ["other provider only", { other: oauth() }, {}, {}, /no stored openai OAuth/],
+    ["refresh aborted", { openai: oauth() }, { refreshAborted: true }, {}, /availability verification failed/],
+    ["refresh error", { openai: oauth() }, { refreshError: true }, {}, /availability verification failed/],
+    ["not subscription", { openai: oauth() }, { subscription: false }, {}, /not using openai subscription/],
+    ["not oauth runtime", { openai: oauth() }, { oauth: false }, {}, /not using openai subscription/],
+    ["check not oauth", { openai: oauth() }, { checkType: "api_key" }, {}, /did not report OAuth/],
+    ["missing path", { openai: oauth() }, {}, { subscriptionAuthPath: undefined }, /absolute approved subscriptionAuthPath/],
+    ["relative path", { openai: oauth() }, {}, { subscriptionAuthPath: "auth.json" }, /absolute approved subscriptionAuthPath/],
+   ];
+   for (const [label, data, flags, extra, pattern] of cases) {
+    const fake = openaiDeps(data, flags);
+    await assert.rejects(mp2Adapter.executeAdapterRequest(openaiRequest(root(), extra), fake.deps), pattern, label);
+    assert.equal(fake.state.sessions.length, 0, label); assert.equal(fake.state.providerCalls, 0, label);
+   }
+   const noStorage = openaiDeps({ openai: oauth() }); delete noStorage.deps.AuthStorage;
+   await assert.rejects(mp2Adapter.executeAdapterRequest(openaiRequest(root()), noStorage.deps), /AuthStorage is unavailable/);
+  });
+  it("rejects other provider/model pairs and Copilot requests carrying an auth path; Copilot behavior is unchanged", async () => {
+   for (const [provider, model] of [["openai", "gpt-6-luna"], ["github-copilot", "gpt-6.1-sol"], ["openai", "gpt-6.1-sol-mini"], ["openai-codex", "gpt-6.1-sol"]]) {
+    const fake = openaiDeps({ openai: oauth() });
+    await assert.rejects(mp2Adapter.executeAdapterRequest(openaiRequest(root(), { provider, model }), fake.deps), /only targets/);
+   }
+   const copilot = fakeAdapterDependencies();
+   await assert.rejects(mp2Adapter.executeAdapterRequest({ ...mp2Request("map_only", root()), subscriptionAuthPath: join(root(), "a.json") }, copilot.deps), /only valid for the OpenAI/);
+   const ok = await mp2Adapter.executeAdapterRequest(mp2Request("map_only", root()), copilot.deps);
+   assert.equal(ok.adapterVersion, "mp2-pi-sdk-luna-1.0.0"); assert.equal("credentials" in copilot.state.runtimes[0], false); assert.equal("authentication" in ok, false);
+  });
+  it("stops before any prompt if the session model, thinking level, or system prompt differs", async () => {
+   for (const mutate of [(s: any) => { s.model = { provider: "openai", id: "other" }; }, (s: any) => { s.thinkingLevel = "high"; }, (s: any) => { s.thinkingLevel = "off"; }, (s: any) => { s.systemPrompt = "no map"; }]) {
+    const fake = openaiDeps({ openai: oauth() }); const create = fake.deps.createAgentSession;
+    fake.deps.createAgentSession = async (o: any) => { const r = await create(o); mutate(r.session); return r; };
+    await assert.rejects(mp2Adapter.executeAdapterRequest(openaiRequest(root()), fake.deps), /differs from the approved configuration/);
+    assert.equal(fake.state.prompts, 0); assert.equal(fake.state.sessions[0].disposed, true);
+   }
+  });
+  it("approval/proposal accept exactly the OpenAI profile on the LIVE SMOKE manifest only", async () => {
+   const smokePath = "evaluation/smoke-task-manifest.json"; const manifestBytes = readFileSync(smokePath); const manifest = JSON.parse(manifestBytes.toString("utf8"));
+   const authPath = join(root(), "approved-auth.json");
+   const entry = join(root(), "adapter-entry.mjs"); writeFileSync(entry, "// identity fixture\n");
+   const inputs = mp2Eval.approvalInputs(smokePath, undefined, { provider: "openai", model: "gpt-6.1-sol", subscriptionAuthPath: authPath });
+   assert.equal(inputs.provider, "openai"); assert.equal(inputs.model, "gpt-6.1-sol"); assert.equal(inputs.subscriptionAuthPath, authPath);
+   assert.equal(inputs.adapterId, "pi-mindplace-mp2-pi-sdk-sol-openai-oauth"); assert.equal(inputs.adapterVersion, "mp2-pi-sdk-sol-openai-oauth-1.1.0"); assert.equal(inputs.runCount, 2);
+   assert.equal(inputs.settings.thinkingLevel, "low"); assert.equal(mp2Eval.approvalInputs(smokePath).settings.thinkingLevel, "off");
+   const copilotInputs = mp2Eval.approvalInputs(smokePath);
+   assert.equal(copilotInputs.provider, "github-copilot"); assert.equal(copilotInputs.adapterVersion, "mp2-pi-sdk-luna-1.0.0"); assert.equal("subscriptionAuthPath" in copilotInputs, false);
+   const approval: any = { schemaVersion: 1, approved: true, approvedBy: "test-only", approvedAt: "2026-10-16T12:00:00Z", manifestSha256: inputs.manifestSha256, fixtureDigest: inputs.fixtureDigest, harnessSha256: inputs.harnessSha256, rubricSha256: inputs.rubricSha256, provider: inputs.provider, model: inputs.model, subscriptionAuthPath: authPath, settings: inputs.settings, repetitions: inputs.repetitions, liveSmoke: inputs.liveSmoke, adapterVersion: inputs.adapterVersion, piSdkVersion: "1.2.0", sourceTreeSha256: inputs.sourceTreeSha256, piSdkIntegrity: inputs.piSdkIntegrity, environment: inputs.environment, adapterId: inputs.adapterId, adapterCommand: "node", adapterArgs: [entry], adapterEntry: entry, adapterEntrySha256: mp2Eval.sha256(readFileSync(entry)) };
+   const verify = (a: any) => mp2Eval.verifyApproval({ manifestBytes, manifest, approval: a, adapterCommand: "node", adapterArgs: [entry] });
+   assert.equal(verify(approval).fixtureDigest, inputs.fixtureDigest);
+   for (const level of ["off", "high", "minimal"]) assert.throws(() => verify({ ...approval, settings: { ...approval.settings, thinkingLevel: level } }), /allowlisted provider\/model/, level);
+   assert.throws(() => verify({ ...approval, adapterVersion: "mp2-pi-sdk-sol-openai-oauth-1.0.0" }), /allowlisted provider\/model/);
+   assert.throws(() => verify({ ...approval, settings: { ...approval.settings, maxOutputTokens: 4096 } }), /allowlisted provider\/model/);
+   const schemaDoc = JSON.parse(readFileSync("evaluation/execution-approval.schema.json", "utf8"));
+   const Ajv2020: any = (await import("ajv/dist/2020.js")).default;
+   const validate = new Ajv2020({ strict: false, validateFormats: false }).compile(schemaDoc);
+   const ok = (_schema: any, value: any): boolean => validate(value);
+   const withLevel = (a: any, level: string) => ({ ...a, settings: { ...a.settings, thinkingLevel: level } });
+   assert.ok(ok(schemaDoc, JSON.parse(JSON.stringify(approval))));
+   for (const level of ["off", "high"]) assert.ok(!ok(schemaDoc, withLevel(approval, level)), `openai ${level}`);
+   assert.ok(!ok(schemaDoc, { ...approval, adapterVersion: "mp2-pi-sdk-sol-openai-oauth-1.0.0" }));
+   const copilotApproval: any = { ...approval, provider: "github-copilot", model: "gpt-6-luna", adapterId: "pi-mindplace-mp2-pi-sdk-luna", adapterVersion: "mp2-pi-sdk-luna-1.0.0", settings: mp2Eval.approvalInputs(smokePath).settings }; delete copilotApproval.subscriptionAuthPath;
+   assert.ok(ok(schemaDoc, copilotApproval)); assert.ok(!ok(schemaDoc, withLevel(copilotApproval, "low")));
+   assert.throws(() => verify({ ...approval, model: "gpt-6-luna" }), /allowlisted provider\/model/);
+   assert.throws(() => verify({ ...approval, provider: "github-copilot" }), /allowlisted provider\/model/);
+   assert.throws(() => verify({ ...approval, adapterVersion: "mp2-pi-sdk-luna-1.0.0" }), /allowlisted provider\/model/);
+   assert.throws(() => verify({ ...approval, adapterId: "pi-mindplace-mp2-pi-sdk-luna" }), /allowlisted provider\/model/);
+   assert.throws(() => verify({ ...approval, subscriptionAuthPath: undefined }), /absolute approved subscriptionAuthPath/);
+   assert.throws(() => verify({ ...approval, subscriptionAuthPath: "auth.json" }), /absolute approved subscriptionAuthPath/);
+   assert.throws(() => verify({ ...approval, liveSmoke: false }), /LIVE SMOKE/);
+   assert.throws(() => mp2Eval.approvalInputs(mp2Eval.DEFAULT_MANIFEST, undefined, { provider: "openai", model: "gpt-6.1-sol", subscriptionAuthPath: authPath }), /LIVE SMOKE/);
+   assert.throws(() => mp2Eval.approvalInputs(smokePath, undefined, { provider: "openai", model: "gpt-6.1-sol" }), /absolute --subscription-auth-path/);
+   assert.throws(() => mp2Eval.approvalInputs(smokePath, undefined, { provider: "openai", model: "gpt-6-luna", subscriptionAuthPath: authPath }), /Unsupported provider\/model/);
+   assert.throws(() => mp2Eval.approvalInputs(smokePath, undefined, { subscriptionAuthPath: authPath }), /only valid with the OpenAI/);
+   const schema = JSON.parse(readFileSync("evaluation/execution-approval.schema.json", "utf8"));
+   assert.deepEqual(schema.properties.provider.enum, ["github-copilot", "openai"]); assert.ok(schema.properties.subscriptionAuthPath);
+  });
+  it("child environment carries no API keys; Copilot token only for the Copilot profile", () => {
+   const iso = { home: "h", session: "s", temp: "t" };
+   const env = { PATH: "p", OPENAI_API_KEY: "k1", ANTHROPIC_API_KEY: "k2", COPILOT_GITHUB_TOKEN: "c", OPENAI_BASE_URL: "u" };
+   const openai = mp2Eval.buildChildEnv(iso, { provider: "openai" }, env);
+   assert.deepEqual(Object.keys(openai).filter(k => /KEY|TOKEN|OPENAI|ANTHROPIC|COPILOT/.test(k)), []);
+   assert.equal(openai.HOME, "h"); assert.equal(openai.PI_CODING_AGENT_DIR, "h");
+   const copilot = mp2Eval.buildChildEnv(iso, { provider: "github-copilot" }, env);
+   assert.equal(copilot.COPILOT_GITHUB_TOKEN, "c"); assert.ok(!("OPENAI_API_KEY" in copilot) && !("ANTHROPIC_API_KEY" in copilot));
+  });
+ });
  it("keeps query scope rooted at cwd unless an explicit root is selected", async () => {
   const a = root(), b = root();
   saveGraph(a, [{ id: "a_file", label: "a.ts", type: "file", sourceFile: "a.ts" }, { id: "a_target", label: "alphaTarget", type: "function", sourceFile: "a.ts" }]);
@@ -392,6 +681,30 @@ describe("tool root and explanation regressions", () => {
   if (used === undefined || budget === undefined) throw new Error("query details should include output budget metrics");
   assert.ok(used <= budget);
   assert.ok(estimateQueryTokens(textOf(explicit)) <= budget);
+ });
+
+ it("builds directly from the command, refreshes stale graphs, and explains C# callers by short name", async () => {
+  const cwd = root();
+  mkdirSync(join(cwd, "src"));
+  const source = join(cwd, "src", "Service.cs");
+  writeFileSync(source, "namespace App; class Service { void Run() { Save(); } void Save() {} void SaveMore() {} }");
+  let command!: (args: string, context: unknown) => Promise<void>;
+  extension({ registerTool() {}, on() {}, registerCommand(_name: string, config: any) { command = config.handler; } } as any);
+  const notices: string[] = [];
+  const context = { cwd, hasUI: false, ui: { notify(message: string) { notices.push(message); } } };
+  await command("build", context);
+  assert.match(notices[0], /Mind Place built/);
+  const explain = (name: string) => MindplaceExplainTool.execute("explain", { name }, signal(), () => {}, ctx(cwd));
+  const save = await explain("Save");
+  assert.equal(save.details.status, "matched");
+  assert.match(textOf(save), /← \*\*App.Service.Run\*\*.*Service.cs` L1/);
+  assert.equal((await explain("src/Service.cs")).details.status, "matched");
+  writeFileSync(source, "namespace App; class Service { void Refresh() {} }");
+  assert.equal((await explain("Refresh")).details.status, "stale");
+  await command("build", context);
+  assert.equal((await explain("Refresh")).details.status, "matched");
+  await command("rebuild", context);
+  assert.match(notices.at(-1)!, /1 extracted/);
  });
 
  it("reports exact duplicate symbols as ambiguous and supports file disambiguation", async () => {

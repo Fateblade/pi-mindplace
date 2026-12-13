@@ -1,6 +1,6 @@
 # Mind Place second implementation plan
 
-Status: proposed and filed; implementation has not started.
+Status: MP2-01 through MP2-06 implemented. MP2-07 remains empirically incomplete. This is the original plan; see [branch validation](docs/BRANCH_VALIDATION.md) for the current results.
 
 ## Purpose and evidence
 

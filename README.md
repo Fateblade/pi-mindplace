@@ -12,6 +12,8 @@ An optional, local code-navigation aid for pi. Build a queryable graph from supp
 2. **`mindplace_query`** uses TF-IDF scoring and BFS traversal to find the most relevant subgraph within your token budget
 3. **`mindplace_explain`** drills into a single entity and shows all its connections
 
+**Upgrading an existing graph?** Run `/mindplace build` once. Graphs built with older symbol identities are reported as `unknown` until rebuilt. The first refresh re-extracts incompatible cache entries automatically.
+
 ### Optional navigation context
 
 When loaded, the extension adds short advisory guidance but does not verify or read graph/source content on passive prompts. It reports `not_built` or `not_checked`; builds and queries remain optional. Explicit `/mindplace status`, `mindplace_query`, and `mindplace_explain` perform full supported-source and graph-generation verification; query/explain return graph results only when `verified_current`. `stale`, `unknown`, and `verification_in_progress` return status only. `PI_MINDPLACE_CONTEXT=map` does not load an unverified map (it explains that explicit verification is needed); set `PI_MINDPLACE_CONTEXT=off` to contribute no prompt guidance. No token/time savings are claimed without matched agent-run measurements.
@@ -90,7 +92,7 @@ mindplace_build autoIgnore=false          # read-only/review build; do not edit 
 mindplace_query question="How does authentication flow work?" budget=4000
 ```
 
-Returns a relevance-ranked, budgeted subgraph when the selected project's graph is available. Output size is a character-based estimate; query use is optional and source inspection remains available. `path` selects a project root; use `budget` and `minScore` to tune retrieval.
+Returns lexical matches first, then direct callers, callees and inheritance neighbors of the top matches when space permits. Neighbors that do not meet `minScore` are labeled **connected context**, not scored as matches. `path` selects a project root. `budget` is a character-based token estimate.
 
 ### Explain a node
 
@@ -98,7 +100,7 @@ Returns a relevance-ranked, budgeted subgraph when the selected project's graph 
 mindplace_explain name="authenticateUser"
 ```
 
-Shows detailed info about a specific entity: where it's defined, what it connects to, and what calls it.
+Shows the definition and the files and lines of connected symbols. For example, `mindplace_explain name="Save" type="method"` can find `App.Service.Save` without matching `SaveMore`. If multiple candidates remain, pass an exact ID or add `file="src/Service.cs"`.
 
 ### Command shortcuts
 
@@ -107,8 +109,9 @@ The `/mindplace` command provides quick access:
 ```
 /mindplace              # show availability (does not verify freshness)
 /mindplace status       # full on-demand freshness verification
-/mindplace "auth flow"  # query shortcut (verifies before graph results)
-/mindplace build        # rebuild
+/mindplace "auth flow"  # ask the agent to query the graph
+/mindplace build        # build or refresh locally, reusing unchanged files
+/mindplace rebuild      # rebuild locally, ignoring cached extraction
 ```
 
 ## Architecture
@@ -144,7 +147,7 @@ pi-mindplace was inspired by [graphify](https://github.com/codelion/graphify). I
 
 - Zero Python: pure TypeScript/Node.js, no Python required
 - Zero LLM cost for building: tree-sitter AST parsing is deterministic and local
-- Minimal dependencies: only `tree-sitter` and language grammars. No numpy, no scikit-learn, no networkx
+- Local analysis uses `tree-sitter` and language grammars. The C grammar is pinned directly for C++ compatibility because npm ignores dependency-level overrides when installing a tarball.
 - PageRank without numpy: pure JS power iteration in ~25 lines
 - TF-IDF without scikit-learn: hand-rolled lexical relevance scoring, separate from PageRank centrality and not answer-accuracy confidence
 - Louvain without networkx: greedy modularity optimization in ~50 lines
@@ -154,11 +157,11 @@ pi-mindplace was inspired by [graphify](https://github.com/codelion/graphify). I
 
 ## Binding and freshness limitations
 
-Call/import extraction is conservative static analysis, not compiler-backed resolution. C# same-class unqualified/`this` calls are resolved only where a target is unambiguous; overloads, inheritance, cross-file namespace/project semantics, dynamic receivers, and external libraries remain unresolved and are reported where detected. JavaScript/TypeScript local calls and straightforward relative named/default/aliased/namespace imports are best-effort and should be verified against source. The scan is bounded at 10,000 supported files and individual files above 1 MB are skipped with diagnostics. Graph freshness metadata compares complete supported-file membership and SHA-256 content. Verification brackets each file read with stats, walks membership before/after, and hashes the graph generation again before returning; the read interval is not an atomic whole-tree snapshot, and unobserved A→B→A edits remain outside the guarantee. Old/legacy graphs, unreadable files, incomplete/limited scans, and observed concurrent changes fail closed as `unknown` or `stale`. A rebuild is optional. See [the MP2-05 acceptance ledger](docs/IMPLEMENTATION_2_FRESHNESS.md) for operation counters, synthetic benchmark results, compatibility, and exact deferrals.
+Call/import extraction is conservative static analysis, not compiler-backed resolution. Within the selected root, C# supports unambiguous same-type calls, local functions, qualified calls across files, namespace imports, partial types and base-type links. Overload resolution, inherited member lookup, cross-assembly semantics, dynamic receivers and external libraries remain outside this scope. JavaScript/TypeScript local calls and straightforward relative named/default/aliased/namespace imports are best-effort and should be verified against source. The scan is bounded at 10,000 supported files and individual files above 1 MB are skipped with diagnostics. Graph freshness metadata compares complete supported-file membership and SHA-256 content. Verification brackets each file read with stats, walks membership before/after, and hashes the graph generation again before returning; the read interval is not an atomic whole-tree snapshot, and unobserved A→B→A edits remain outside the guarantee. Old/legacy graphs, unreadable files, incomplete/limited scans, and observed concurrent changes fail closed as `unknown` or `stale`. A rebuild is optional. See [the MP2-05 acceptance ledger](docs/IMPLEMENTATION_2_FRESHNESS.md) for operation counters, synthetic benchmark results, compatibility, and exact deferrals.
 
 ## Quality evaluation
 
-See [`docs/QUALITY_EVALUATION.md`](docs/QUALITY_EVALUATION.md) for the synthetic fixture protocol and the matched agent-run evaluation required before making savings claims. The MP2-07 task manifest, execution gate, offline-only smoke, and unexecuted run proposal are documented in [`docs/IMPLEMENTATION_2_EVALUATION.md`](docs/IMPLEMENTATION_2_EVALUATION.md).
+See [`docs/QUALITY_EVALUATION.md`](docs/QUALITY_EVALUATION.md) for the synthetic fixture protocol and the matched agent-run evaluation required before making savings claims. The MP2-07 task manifest, execution gate, offline checks, bounded smoke history and unexecuted full-run proposal are documented in [`docs/IMPLEMENTATION_2_EVALUATION.md`](docs/IMPLEMENTATION_2_EVALUATION.md).
 
 ## License
 

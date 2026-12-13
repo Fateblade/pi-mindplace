@@ -7,7 +7,8 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, 
 import { cpus, release, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadGraphApi, pinnedSdkProvenance, provisionGraph } from "./mp2-pi-sdk-adapter.mjs";
+import { loadGraphApi, pinnedSdkProvenance, profileFor, provisionGraph } from "./mp2-pi-sdk-adapter.mjs";
+import { parseAdapterDiagnosticOutput } from "./mp2-adapter-diagnostics.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 export const PACKAGE_ROOT = resolve(SCRIPT_DIR, "..");
@@ -17,7 +18,7 @@ const ORDINARY_TOOLS = ["list_files", "search_text", "read_file", "read_diff"];
 const GRAPH_TOOLS = ["mindplace_query", "mindplace_explain", "mindplace_build"];
 const TARGET_PROVIDER = "github-copilot";
 const TARGET_MODEL = "gpt-6-luna";
-const APPROVED_SETTINGS = { contextEstimateTokens: 16000, maxOutputTokens: 2048, ordinaryToolCalls: 32, graphToolCalls: 16, timeLimitSeconds: 600, thinkingLevel: "off" };
+const TIME_LIMIT_SECONDS = profileFor(TARGET_PROVIDER, TARGET_MODEL).settings.timeLimitSeconds;
 
 export function sha256(bytes) { return createHash("sha256").update(bytes).digest("hex"); }
 function canonicalJson(value) {
@@ -47,7 +48,7 @@ export function environmentFingerprint() {
   return { nodeVersion: process.version, platform: process.platform, arch: process.arch, osRelease: release(), cpuModel: cpus()[0]?.model ?? "unknown", logicalCpuCount: cpus().length, locale: process.env.LC_ALL ?? process.env.LANG ?? "unset", timezone: Intl.DateTimeFormat().resolvedOptions().timeZone };
 }
 function harnessSha256() { return sha256(readFileSync(fileURLToPath(import.meta.url))); }
-const SOURCE_ROOTS = ["src", "scripts/mp2-eval.mjs", "scripts/mp2-pi-sdk-adapter.mjs", "package.json", "package-lock.json", "assets/vis-network.min.js"];
+const SOURCE_ROOTS = ["src", "scripts/mp2-eval.mjs", "scripts/mp2-pi-sdk-adapter.mjs", "scripts/mp2-adapter-diagnostics.mjs", "package.json", "package-lock.json", "assets/vis-network.min.js"];
 export function evaluationSourceDigest(packageRoot = PACKAGE_ROOT) {
   const rows = [];
   for (const entry of SOURCE_ROOTS) {
@@ -84,10 +85,14 @@ function shuffle(values, random) {
 }
 function validateAdapterMetrics(output, approval, treatment) {
   assert(output && output.schemaVersion === 1, "Adapter response must use schemaVersion 1.");
-  assert(output.provider === approval.provider && output.model === approval.model && output.provider === TARGET_PROVIDER && output.model === TARGET_MODEL, "Adapter-reported provider/model differs from the approved Luna identity.");
+  assert(output.provider === approval.provider && output.model === approval.model && profileFor(output.provider, output.model) !== undefined, "Adapter-reported provider/model differs from the approved allowlisted identity.");
   assert(output.adapterVersion === approval.adapterVersion && output.settings !== undefined && canonicalJson(output.settings) === canonicalJson(approval.settings), "Adapter must echo the approved adapterVersion and settings; reported settings differ from the approval.");
   assert(typeof output.answer === "string", "Adapter response must include the answer text for blinded scoring.");
   const usage = output.usage;
+  if (profileFor(approval.provider, approval.model)?.subscription) {
+    assert(output.authentication?.type === "oauth" && output.authentication?.subscription === true, "Adapter did not verify subscription OAuth.");
+    if (usage) usage.subscriptionOAuthVerified = true;
+  }
   assert(usage && Number.isFinite(usage.sessionWallMs) && usage.sessionWallMs >= 0 && ["inputTokens", "outputTokens", "toolDeclarationTokens", "toolPromptTokens"].every(key => usage[key] === null || (Number.isFinite(usage[key]) && usage[key] >= 0)), "Adapter must report nonnegative session time; unavailable usage and unmeasurable token splits must be null, never fabricated zero.");
   assert((usage.inputTokens === null) === (usage.outputTokens === null), "Input/output usage availability must be consistent.");
   assert((usage.outputTokens === null || usage.outputTokens <= approval.settings.maxOutputTokens) && usage.maxOutputTokens === approval.settings.maxOutputTokens, "Adapter output usage exceeds the approved output cap.");
@@ -131,6 +136,7 @@ function makeAdapterRequest({ runId, task, repetition, treatment, workspace, iso
   return {
     protocol: "pi-mindplace-mp2-adapter-v1", runId, taskId: task.id, repetition, taskText: task.prompt,
     workspace, timeLimitSeconds: timeoutSeconds, provider: approval.provider, model: approval.model,
+    ...(approval.provider === "openai" ? { subscriptionAuthPath: approval.subscriptionAuthPath } : {}),
     settings: approval.settings, context: { repositoryMap: readFileSync(join(workspace, "README.md"), "utf8") },
     isolation,
     tools: { ordinary: ORDINARY_TOOLS, graph: graphAvailable ? GRAPH_TOOLS : [], graphUseRequired: false },
@@ -140,10 +146,19 @@ function makeAdapterRequest({ runId, task, repetition, treatment, workspace, iso
 }
 function writeJson(path, value) { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`); }
 
+/** Minimal child environment. No API-key variables ever; COPILOT_GITHUB_TOKEN is passed only for the Copilot profile; OpenAI uses the approved subscription auth path via the request, never env. */
+export function buildChildEnv(isolated, approval, env = process.env) {
+  const childEnv = { PATH: env.PATH ?? "", HOME: isolated.home, USERPROFILE: isolated.home, TMPDIR: isolated.temp, TEMP: isolated.temp, TMP: isolated.temp, PI_CODING_AGENT_DIR: isolated.home, PI_CODING_AGENT_SESSION_DIR: isolated.session, PI_OFFLINE: "1", PI_TELEMETRY: "0", PI_MINDPLACE_EVAL_REQUEST_PROTOCOL: "pi-mindplace-mp2-adapter-v1" };
+  for (const key of ["SystemRoot", "WINDIR", "ComSpec", "PATHEXT"]) if (env[key]) childEnv[key] = env[key];
+  // Explicit documented Copilot credential pass-through only. Pi reads it via its provider auth interface; it is never logged or serialized.
+  if (approval?.provider === TARGET_PROVIDER && env.COPILOT_GITHUB_TOKEN) childEnv.COPILOT_GITHUB_TOKEN = env.COPILOT_GITHUB_TOKEN;
+  return childEnv;
+}
+
 /** Preflight verifies the complete approval tuple. It never creates/spawns the adapter. */
 export function verifyApproval({ manifestBytes, manifest, packageRoot = PACKAGE_ROOT, approval, adapterCommand, adapterArgs }) {
   validateManifest(manifest, { allowSmoke: true });
-  assert(manifest.timeLimitSeconds === APPROVED_SETTINGS.timeLimitSeconds, "Manifest time limit differs from the frozen approval setting.");
+  assert(manifest.timeLimitSeconds === TIME_LIMIT_SECONDS, "Manifest time limit differs from the frozen approval setting.");
   assert(approval && approval.schemaVersion === 1 && approval.approved === true && typeof approval.approvedBy === "string" && approval.approvedBy.trim(), "Missing explicit approval artifact (schemaVersion 1, approved, approvedBy required). No adapter launch is authorized.");
   assert(approval.manifestSha256 === sha256(manifestBytes), "Approval manifest hash mismatch. No adapter launch is authorized.");
   assert(approval.harnessSha256 === harnessSha256(), "Approval harness hash mismatch. No adapter launch is authorized.");
@@ -155,7 +170,11 @@ export function verifyApproval({ manifestBytes, manifest, packageRoot = PACKAGE_
   assert(approval.environment && Object.keys(actualEnvironment).every(key => approval.environment[key] === actualEnvironment[key]) && Object.keys(approval.environment).length === Object.keys(actualEnvironment).length, "Approved environment differs from this runtime.");
   const expectedRubricHash = sha256(JSON.stringify(manifest.tasks.map(task => ({ id: task.id, expectedTargets: task.expectedTargets, maxScore: task.maxScore, rubric: task.rubric }))));
   assert(approval.rubricSha256 === expectedRubricHash, "Approval rubric hash mismatch.");
-  assert(approval.provider === TARGET_PROVIDER && approval.model === TARGET_MODEL && canonicalJson(approval.settings) === canonicalJson(APPROVED_SETTINGS) && typeof approval.adapterId === "string" && approval.adapterId === "pi-mindplace-mp2-pi-sdk-luna" && approval.adapterVersion === "mp2-pi-sdk-luna-1.0.0" && approval.piSdkVersion === "1.2.0", "Approval must pin github-copilot/gpt-6-luna, the adapter version, Pi SDK 1.2.0, and only supported frozen settings.");
+  const profile = profileFor(approval.provider, approval.model);
+  assert(profile && canonicalJson(approval.settings) === canonicalJson(profile.settings) && typeof approval.adapterId === "string" && approval.adapterId === profile.adapterId && approval.adapterVersion === profile.adapterVersion && approval.piSdkVersion === "1.2.0", "Approval must pin an allowlisted provider/model (github-copilot/gpt-6-luna or openai/gpt-6.1-sol), its adapter id/version, Pi SDK 1.2.0, and only supported frozen settings.");
+  if (profile.liveSmokeOnly) assert(approval.liveSmoke === true && manifest.liveSmoke === true, "The OpenAI subscription profile is restricted to the LIVE SMOKE manifest.");
+  if (profile.subscription) assert(typeof approval.subscriptionAuthPath === "string" && approval.subscriptionAuthPath.length > 0 && !approval.subscriptionAuthPath.includes("\0") && isAbsolute(approval.subscriptionAuthPath), "The OpenAI subscription profile requires an absolute approved subscriptionAuthPath.");
+  else assert(approval.subscriptionAuthPath === undefined, "subscriptionAuthPath is only valid for the OpenAI subscription profile.");
   assert(approval.sourceTreeSha256 === evaluationSourceDigest(packageRoot), "Evaluation source-tree digest mismatch. No adapter launch is authorized.");
   assert(approval.piSdkIntegrity === pinnedSdkProvenance(packageRoot).integrity, "Approval Pi SDK lock integrity differs from the declared pinned dependency. No adapter launch is authorized.");
   assert(approval.adapterCommand === adapterCommand && JSON.stringify(approval.adapterArgs) === JSON.stringify(adapterArgs), "Adapter command differs from the explicitly approved command.");
@@ -307,7 +326,7 @@ async function runCore({ manifestPath = DEFAULT_MANIFEST, outputDirectory, packa
         const isolated = { home: join(isolationRoot, "agent-home"), session: join(isolationRoot, "session-data"), temp: join(isolationRoot, "agent-temp") };
         for (const directory of Object.values(isolated)) mkdirSync(directory, { recursive: true });
         const request = makeAdapterRequest({ runId, task: item.task, repetition: item.repetition, treatment, workspace, isolation: isolated, approval: approval ?? { provider: "HARNESS_SIMULATION", model: "NONE", settings: {} }, provisioning: item.graphProvisioning, graphBuild, timeoutSeconds: manifest.timeLimitSeconds });
-        let answer, usage, provider, model, failure = null, measuredWallMs; const stopFailures = [];
+        let answer, usage, provider, model, failure = null, measuredWallMs, adapterDiagnostic; const stopFailures = [];
         if (synthetic) {
           const began = performance.now();
           // Deliberately canned adapter: no model/provider/agent call is possible in this branch.
@@ -317,27 +336,29 @@ async function runCore({ manifestPath = DEFAULT_MANIFEST, outputDirectory, packa
           usage = { inputTokens: 0, outputTokens: 0, toolDeclarationTokens: 0, toolPromptTokens: 0, sessionWallMs: measuredWallMs, toolCalls: events, inspectedPaths: [], retrievedTargets: [], wrongTargetDetours: 0 };
         } else {
           const started = performance.now();
-          const childEnv = { PATH: process.env.PATH ?? "", HOME: isolated.home, USERPROFILE: isolated.home, TMPDIR: isolated.temp, TEMP: isolated.temp, TMP: isolated.temp, PI_CODING_AGENT_DIR: isolated.home, PI_CODING_AGENT_SESSION_DIR: isolated.session, PI_OFFLINE: "1", PI_TELEMETRY: "0", PI_MINDPLACE_EVAL_REQUEST_PROTOCOL: "pi-mindplace-mp2-adapter-v1" };
-          for (const key of ["SystemRoot", "WINDIR", "ComSpec", "PATHEXT"]) if (process.env[key]) childEnv[key] = process.env[key];
-          // Explicit documented Copilot credential pass-through only. Pi reads it via its provider auth interface; it is never logged or serialized.
-          if (process.env.COPILOT_GITHUB_TOKEN) childEnv.COPILOT_GITHUB_TOKEN = process.env.COPILOT_GITHUB_TOKEN;
+          const childEnv = buildChildEnv(isolated, approval);
           const child = spawnSync(adapterCommand, adapterArgs, { input: JSON.stringify(request), cwd: workspace, encoding: "utf8", timeout: manifest.timeLimitSeconds * 1000, maxBuffer: 20 * 1024 * 1024, windowsHide: true, env: childEnv });
           measuredWallMs = performance.now() - started;
-          if (child.error) failure = String(child.error);
-          else if (child.status !== 0) failure = `adapter exited ${child.status}: ${child.stderr?.slice(0, 4000) ?? ""}`;
+          // Extract only a complete, validated diagnostic on failure. Stderr remains unread.
+          if (child.error || child.status !== 0) adapterDiagnostic = parseAdapterDiagnosticOutput(child.stdout);
+          // Never persist child stderr or exception text: SDK/auth failures can contain private paths or credentials.
+          if (child.error) failure = child.error.code === "ETIMEDOUT" ? "adapter process timed out" : "adapter process failed to start or complete";
+          else if (child.status !== 0) failure = `adapter exited ${Number.isInteger(child.status) ? child.status : "without a status"}`;
           if (!failure) {
             try {
               const output = JSON.parse(child.stdout); usage = validateAdapterMetrics(output, approval, treatment); answer = output.answer; provider = output.provider; model = output.model;
               if (usage.contextBudgetAbort) stopFailures.push("adapter stopped: estimated context budget exceeded");
               if (usage.toolLimitReached) stopFailures.push("adapter stopped: tool-call limit reached");
               if (usage.outputLimitReached) stopFailures.push("adapter stopped: output-token limit reached");
+              if (usage.assistantFailure === "error" || usage.assistantFailure === "aborted") stopFailures.push(`assistant response ${usage.assistantFailure} (private error details withheld)`);
+              if (!answer.trim()) stopFailures.push("adapter returned no assistant answer");
             }
-            catch (error) { failure = `invalid adapter response: ${error instanceof Error ? error.message : String(error)}`; }
+            catch { failure = "invalid adapter response (details withheld)"; }
           }
           if (failure) { answer = "ADAPTER FAILURE — no score should be inferred."; provider = approval.provider; model = approval.model; usage = { inputTokens: null, outputTokens: null, toolDeclarationTokens: null, toolPromptTokens: null, sessionWallMs: measuredWallMs, toolCalls: [], inspectedPaths: [], retrievedTargets: [], wrongTargetDetours: null, measurement: "adapter failure; usage unavailable" }; }
         }
         const callCounts = classifyCalls(usage.toolCalls);
-        rows.push({ blindId, taskId: item.task.id, repetition: item.repetition, treatment, randomizedOrder: order, workspaceId: sha256(`${runId}/${item.task.id}/${item.repetition}/${treatment}`).slice(0, 12), graphProvisioning: item.graphProvisioning, provider, model, answer, failures: [...(failure ? [failure] : []), ...stopFailures], metrics: { usage, toolCallCounts: callCounts, inspectedPaths: usage.inspectedPaths, retrievedTargets: usage.retrievedTargets, wrongTargetDetours: usage.wrongTargetDetours, measuredAdapterWallMs: measuredWallMs, graphBuildStatus: graphBuild.status, graphBuildSideEffects: graphBuild.sideEffects, graphToolRuns: usage.graphToolRuns ?? [], graphBuildWallMs: graphBuild.buildWallMs, chargedGraphBuildMs: graphBuild.chargedBuildMs, effectiveWallMsIncludingGraphCharge: measuredWallMs + graphBuild.chargedBuildMs } });
+        rows.push({ blindId, taskId: item.task.id, repetition: item.repetition, treatment, randomizedOrder: order, workspaceId: sha256(`${runId}/${item.task.id}/${item.repetition}/${treatment}`).slice(0, 12), graphProvisioning: item.graphProvisioning, provider, model, answer, failures: [...(failure ? [failure] : []), ...stopFailures], metrics: { ...(typeof adapterDiagnostic !== "undefined" ? { adapterDiagnostic } : {}), usage, toolCallCounts: callCounts, inspectedPaths: usage.inspectedPaths, retrievedTargets: usage.retrievedTargets, wrongTargetDetours: usage.wrongTargetDetours, measuredAdapterWallMs: measuredWallMs, graphBuildStatus: graphBuild.status, graphBuildSideEffects: graphBuild.sideEffects, graphToolRuns: usage.graphToolRuns ?? [], graphBuildWallMs: graphBuild.buildWallMs, chargedGraphBuildMs: graphBuild.chargedBuildMs, effectiveWallMsIncludingGraphCharge: measuredWallMs + graphBuild.chargedBuildMs } });
       }
     }
     const result = packageRunResult({ manifest, manifestHash, fixtureHash, approval: approval ?? { provider: "HARNESS_SIMULATION", model: "NONE", settings: {} }, runId, rows, synthetic });
@@ -346,7 +367,7 @@ async function runCore({ manifestPath = DEFAULT_MANIFEST, outputDirectory, packa
     writeJson(join(outputDirectory, "results.json"), result);
     writeJson(join(outputDirectory, "blind-score-sheet.json"), blind.scoreSheet);
     writeJson(join(outputDirectory, "scoring-key.sealed.json"), blind.scoringKey);
-    writeJson(join(outputDirectory, "run-provenance.json"), { schemaVersion: 1, runId, harnessSimulation: synthetic, empirical: !synthetic, decisionEligible: false, manifestSha256: manifestHash, fixtureDigest: fixtureHash, harnessSha256: harnessSha256(), sourceTreeSha256: evaluationSourceDigest(), approval: synthetic ? null : { approvedBy: approval.approvedBy, approvedAt: approval.approvedAt, provider: approval.provider, model: approval.model, settings: approval.settings, repetitions: approval.repetitions, environment: approval.environment, rubricSha256: approval.rubricSha256, adapterId: approval.adapterId, adapterVersion: approval.adapterVersion, piSdkVersion: approval.piSdkVersion, sourceTreeSha256: approval.sourceTreeSha256, piSdkIntegrity: approval.piSdkIntegrity, adapterEntry: approval.adapterEntry, adapterEntrySha256: approval.adapterEntrySha256 } });
+    writeJson(join(outputDirectory, "run-provenance.json"), { schemaVersion: 1, runId, harnessSimulation: synthetic, empirical: !synthetic, decisionEligible: false, manifestSha256: manifestHash, fixtureDigest: fixtureHash, harnessSha256: harnessSha256(), sourceTreeSha256: evaluationSourceDigest(), approval: synthetic ? null : { approvedBy: approval.approvedBy, approvedAt: approval.approvedAt, provider: approval.provider, model: approval.model, settings: approval.settings, repetitions: approval.repetitions, environment: approval.environment, rubricSha256: approval.rubricSha256, adapterId: approval.adapterId, adapterVersion: approval.adapterVersion, piSdkVersion: approval.piSdkVersion, sourceTreeSha256: approval.sourceTreeSha256, piSdkIntegrity: approval.piSdkIntegrity, adapterEntry: approval.adapterEntry, adapterEntrySha256: approval.adapterEntrySha256, subscriptionAuth: approval.provider === "openai" ? "approved-path-oauth-only (path and credentials not recorded)" : null } });
     return result;
   } finally { rmSync(tempRoot, { recursive: true, force: true }); }
 }
@@ -367,9 +388,14 @@ export async function runApprovedEvaluation({ manifestPath = DEFAULT_MANIFEST, o
   verifyApproval({ manifestBytes, manifest, packageRoot, approval, adapterCommand, adapterArgs });
   return runCore({ manifestPath, outputDirectory, packageRoot, synthetic: false, adapterCommand, adapterArgs, approval });
 }
-export function approvalInputs(manifestPath = DEFAULT_MANIFEST, packageRoot = PACKAGE_ROOT) {
+export function approvalInputs(manifestPath = DEFAULT_MANIFEST, packageRoot = PACKAGE_ROOT, { provider = TARGET_PROVIDER, model = TARGET_MODEL, subscriptionAuthPath } = {}) {
   const bytes = readFileSync(manifestPath); const manifest = JSON.parse(bytes.toString("utf8")); validateManifest(manifest, { allowSmoke: true });
-  return { piSdkIntegrity: pinnedSdkProvenance(packageRoot).integrity, manifestSha256: sha256(bytes), fixtureDigest: fixtureDigest(manifest, packageRoot), harnessSha256: harnessSha256(), sourceTreeSha256: evaluationSourceDigest(packageRoot), rubricSha256: sha256(JSON.stringify(manifest.tasks.map(task => ({ id: task.id, expectedTargets: task.expectedTargets, maxScore: task.maxScore, rubric: task.rubric })))), repetitions: manifest.repetitions, liveSmoke: manifest.liveSmoke === true, environment: environmentFingerprint(), provider: TARGET_PROVIDER, model: TARGET_MODEL, settings: APPROVED_SETTINGS, adapterId: "pi-mindplace-mp2-pi-sdk-luna", adapterVersion: "mp2-pi-sdk-luna-1.0.0", piSdkVersion: "1.2.0", seed: manifest.seed, taskCount: manifest.tasks.length, runCount: manifest.tasks.length * manifest.repetitions * 2 };
+  const profile = profileFor(provider, model);
+  assert(profile, "Unsupported provider/model; allowlisted pairs are github-copilot/gpt-6-luna and openai/gpt-6.1-sol.");
+  if (profile.liveSmokeOnly) assert(manifest.liveSmoke === true, "The OpenAI subscription profile is restricted to the LIVE SMOKE manifest.");
+  if (profile.subscription) assert(typeof subscriptionAuthPath === "string" && subscriptionAuthPath.length > 0 && !subscriptionAuthPath.includes("\0") && isAbsolute(subscriptionAuthPath), "The OpenAI subscription profile requires an absolute --subscription-auth-path.");
+  else assert(subscriptionAuthPath === undefined, "--subscription-auth-path is only valid with the OpenAI subscription profile.");
+  return { piSdkIntegrity: pinnedSdkProvenance(packageRoot).integrity, manifestSha256: sha256(bytes), fixtureDigest: fixtureDigest(manifest, packageRoot), harnessSha256: harnessSha256(), sourceTreeSha256: evaluationSourceDigest(packageRoot), rubricSha256: sha256(JSON.stringify(manifest.tasks.map(task => ({ id: task.id, expectedTargets: task.expectedTargets, maxScore: task.maxScore, rubric: task.rubric })))), repetitions: manifest.repetitions, liveSmoke: manifest.liveSmoke === true, environment: environmentFingerprint(), provider, model, ...(profile.subscription ? { subscriptionAuthPath } : {}), settings: { ...profile.settings }, adapterId: profile.adapterId, adapterVersion: profile.adapterVersion, piSdkVersion: "1.2.0", seed: manifest.seed, taskCount: manifest.tasks.length, runCount: manifest.tasks.length * manifest.repetitions * 2 };
 }
 
 function parseArgs(argv) {
@@ -385,7 +411,7 @@ function parseArgs(argv) {
 async function main(argv) {
   const args = parseArgs(argv); const get = (key, fallback) => args.values.get(key)?.at(-1) ?? fallback;
   const manifest = get("--manifest", DEFAULT_MANIFEST); const output = get("--out", undefined);
-  if (args.flags.has("--proposal")) { console.log(JSON.stringify(approvalInputs(manifest), null, 2)); return; }
+  if (args.flags.has("--proposal")) { console.log(JSON.stringify(approvalInputs(manifest, PACKAGE_ROOT, { provider: get("--provider", TARGET_PROVIDER), model: get("--model", TARGET_MODEL), subscriptionAuthPath: get("--subscription-auth-path", undefined) }), null, 2)); return; }
   if (args.flags.has("--analyze")) { const result = await runScoredAnalysis({ resultsPath: get("--results", undefined), scoreSheetPath: get("--scores", undefined), scoringKeyPath: get("--key", undefined), outputPath: output }); console.log(JSON.stringify({ runId: result.runId, empirical: result.empirical, taskCount: result.taskLevel.length, output }, null, 2)); return; }
   if (args.flags.has("--smoke")) { const result = await runOfflineSmoke({ manifestPath: manifest, outputDirectory: output ?? join(PACKAGE_ROOT, "evaluation/artifacts/offline-smoke") }); console.log(JSON.stringify({ status: result.executionStatus, runId: result.runId, resultRows: result.results.length, artifacts: output ?? join(PACKAGE_ROOT, "evaluation/artifacts/offline-smoke"), empirical: false, decisionEligible: false }, null, 2)); return; }
   const command = get("--adapter", undefined); const approvalPath = get("--approval", undefined);
