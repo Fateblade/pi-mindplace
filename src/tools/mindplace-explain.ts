@@ -43,8 +43,8 @@ export const MindplaceExplainTool = {
 		if (inspected.status !== "verified_current" || inspected.graphData === undefined) {
 			return {
 				content: [{ type: "text" as const, text: inspected.status === "not_built"
-					? `No graph exists for root \`${root}\`. You can inspect source directly; optionally run mindplace_build with path=\"${root}\` first.`
-					: `Graph at \`${inspected.path}\` is ${inspected.status}: ${inspected.detail ?? "Invalid graph format."} No graph results were returned. You can inspect source directly or rebuild with mindplace_build path=\"${root}\`.` }],
+					? `No graph exists for root \`${root}\`. Inspect source directly or run \`mindplace_build path="${root}"\`.`
+					: `Graph at \`${inspected.path}\` is ${inspected.status}: ${inspected.detail ?? "Invalid graph format."} No graph results were returned. Inspect source directly or refresh with \`mindplace_build path="${root}" update=true\`.` }],
 				details: { status: inspected.status, root, graphPath: inspected.path, detail: inspected.detail },
 				isError: inspected.status === "unknown" || inspected.status === "verification_in_progress",
 			};
@@ -62,11 +62,14 @@ export const MindplaceExplainTool = {
 				}
 				return true;
 			});
-			const byId = candidates.filter(node => node.id.toLowerCase() === name.toLowerCase());
-			const byQualifiedLabel = candidates.filter(node => node.type !== "file" && node.label.toLowerCase() === name.toLowerCase());
-			const byFile = candidates.filter(node => node.type === "file" && (node.sourceFile.toLowerCase() === name.toLowerCase() || node.label.toLowerCase() === name.toLowerCase()));
-			const bySymbolLabel = candidates.filter(node => node.type !== "file" && node.label.toLowerCase() === name.toLowerCase());
-			const matches = byId.length ? byId : byQualifiedLabel.length ? byQualifiedLabel : byFile.length ? byFile : bySymbolLabel.length ? bySymbolLabel : candidates.filter(node => node.type !== "file" && (node.label.toLowerCase().includes(name.toLowerCase()) || node.id.toLowerCase().includes(name.toLowerCase())));
+			const key = name.toLowerCase();
+			const fileName = key.replace(/\\/g, "/");
+			let matches = candidates.filter(node => node.id === name);
+			if (!matches.length) matches = candidates.filter(node => node.id.toLowerCase() === key);
+			if (!matches.length) matches = candidates.filter(node => node.type !== "file" && node.label.toLowerCase() === key);
+			if (!matches.length) matches = candidates.filter(node => node.type === "file" && node.sourceFile.replace(/\\/g, "/").toLowerCase() === fileName);
+			if (!matches.length) matches = candidates.filter(node => node.type !== "file" && node.label.toLowerCase().endsWith(`.${key}`));
+			if (!matches.length && key) matches = candidates.filter(node => node.type !== "file" && node.label.toLowerCase().includes(key));
 			recordRanking();
 			const sorted = matches.sort((a, b) => a.id.localeCompare(b.id));
 			if (!sorted.length) {
@@ -90,7 +93,7 @@ export const MindplaceExplainTool = {
 				if (!other) continue;
 				const direction = edge.source === node.id ? "→" : "←";
 				const group = byRelation.get(edge.relation) ?? [];
-				group.push(`${direction} **${other.label}** (${other.type}) _${edge.confidence}_`);
+				group.push(`${direction} **${other.label}** (${other.type}) _${edge.confidence}_ — \`${other.sourceFile}\`${other.sourceLocation ? ` ${other.sourceLocation}` : ""}`);
 				byRelation.set(edge.relation, group);
 			}
 			const lines = [

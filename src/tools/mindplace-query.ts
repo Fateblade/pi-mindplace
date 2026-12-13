@@ -45,8 +45,8 @@ export const MindplaceQueryTool = {
 		if (inspected.status !== "verified_current" || inspected.graphData === undefined) {
 			return {
 				content: [{ type: "text" as const, text: inspected.status === "not_built"
-					? `No graph exists for root \`${root}\`. Graph use is optional: inspect source directly, or build it with mindplace_build path=\"${root}\` if useful.`
-					: `Graph at \`${inspected.path}\` is ${inspected.status}: ${inspected.detail ?? "Invalid graph format."} No graph results were returned. Inspect source directly or optionally rebuild with mindplace_build path=\"${root}\`.` }],
+					? `No graph exists for root \`${root}\`. Inspect source directly or run \`mindplace_build path="${root}"\`.`
+					: `Graph at \`${inspected.path}\` is ${inspected.status}: ${inspected.detail ?? "Invalid graph format."} No graph results were returned. Inspect source directly or refresh with \`mindplace_build path="${root}" update=true\`.` }],
 				details: { status: inspected.status, root, graphPath: inspected.path, detail: inspected.detail },
 				isError: inspected.status === "unknown" || inspected.status === "verification_in_progress",
 			};

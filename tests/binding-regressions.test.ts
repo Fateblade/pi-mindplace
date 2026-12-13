@@ -1,6 +1,6 @@
 import { afterEach, describe, it } from "node:test";
 import { strict as assert } from "node:assert";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { extract } from "../src/extract.ts";
@@ -34,6 +34,104 @@ describe("conservative call binding", () => {
   const calls = result.edges.filter(edge => edge.source === run.id && edge.relation === "calls");
   assert.equal(calls.filter(edge => edge.target === target.id).length, 2, "alias and namespace member bind to the named declaration");
   assert.ok(calls.some(edge => edge.target === defaultTarget.id), "default import binds its exported declaration");
+ });
+
+ for (const [kind, clause, call] of [
+  ["named alias", "{ helper as alias }", "alias()"],
+  ["default", "helper", "helper()"],
+  ["namespace", "* as helpers", "helpers.helper()"],
+ ]) it(`binds nested TypeScript ${kind} imports with native paths on fresh and cached extraction`, () => {
+  const root = project(); const cache = join(root, "cache");
+  mkdirSync(join(root, "src"));
+  const callerFile = join("src", "main.ts"); const targetFile = join("src", "helper.ts");
+  writeFileSync(join(root, targetFile), "export function helper() {}\nexport default helper;\n");
+  writeFileSync(join(root, callerFile), `import ${clause} from './helper';\nexport function run() { ${call}; }\n`);
+  for (const cached of [false, true]) {
+   const result = extract(root, [callerFile, targetFile], cache);
+   assert.equal(result.cached, cached ? 2 : 0);
+   assert.equal(result.extracted, cached ? 0 : 2);
+   assert.deepEqual(result.diagnostics, [], "native Windows separators must not hide an imported target");
+   const graph = KnowledgeGraph.fromExtraction(result);
+   const run = [...graph.nodes.values()].find(node => node.sourceFile === callerFile && node.label === "run")!;
+   const helper = [...graph.nodes.values()].find(node => node.sourceFile === targetFile && node.label === "helper")!;
+   assert.ok(run && helper, "binding must preserve native sourceFile paths");
+   assert.equal(graph.edges.filter(edge => edge.source === run.id && edge.target === helper.id && edge.relation === "calls").length, 1);
+   assert.ok(graph.edges.every(edge => graph.nodes.has(edge.source) && graph.nodes.has(edge.target)));
+  }
+ });
+
+ it("resolves parent-directory imports to the detected file on cold and cached builds", () => {
+  const root = project(), cache = join(root, "cache");
+  mkdirSync(join(root, "src"));
+  const server = join("src", "server.ts");
+  writeFileSync(join(root, "auth.ts"), "export function authorize() {}");
+  writeFileSync(join(root, server), "import { authorize } from '../auth'; export function run() { authorize(); }");
+  for (const cached of [0, 2]) {
+   const result = extract(root, [server, "auth.ts"], cache);
+   const graph = KnowledgeGraph.fromExtraction(result);
+   assert.equal(result.cached, cached);
+   assert.deepEqual(result.diagnostics, []);
+   assert.ok(graph.edges.some(e => e.relation === "imports" && graph.nodes.get(e.target)?.label === "auth.ts"));
+   assert.ok(graph.edges.some(e => e.relation === "calls" && graph.nodes.get(e.target)?.label === "authorize"));
+  }
+ });
+
+ it("distinguishes similarly named files, mixed-language types, and symbols named file", () => {
+  const root = project(); mkdirSync(join(root, "src"));
+  const paths = [join("src", "a.ts"), "src_a.ts", "src_a.js"];
+  for (const file of paths) writeFileSync(join(root, file), "function file() {} class Worker { static Go() {} }");
+  writeFileSync(join(root, "C.cs"), "class C { void Run() { Worker.Go(); } }");
+  const result = extract(root, [...paths, "C.cs"]);
+  assert.equal(result.nodes.filter(n => n.type === "file").length, 4);
+  assert.equal(result.nodes.filter(n => n.label === "file" && n.type === "function").length, 3);
+  assert.ok(!result.edges.some(e => e.relation === "calls"));
+  assert.ok(result.diagnostics.some(d => d.message.includes("Worker.Go")));
+ });
+
+ it("rebinds cached import edges after a module appears without parsing commented-out imports", () => {
+  const root = project(), cache = join(root, "cache");
+  writeFileSync(join(root, "main.ts"), `import { helper } from './new';
+   // import { helper as absent } from './new';
+   export function run() { helper(); absent(); }`);
+  extract(root, ["main.ts"], cache);
+  writeFileSync(join(root, "new.ts"), "export function helper() {}");
+  const result = extract(root, ["main.ts", "new.ts"], cache);
+  const graph = KnowledgeGraph.fromExtraction(result);
+  assert.equal(result.cached, 1);
+  assert.ok(graph.edges.some(e => e.relation === "imports" && graph.nodes.get(e.target)?.label === "new.ts"));
+  assert.equal(graph.edges.filter(e => e.relation === "calls").length, 1);
+  assert.ok(result.diagnostics.some(d => d.message.includes("absent")));
+ });
+
+ it("prefers the nearest TS callable and never resolves a callback parameter to a global", () => {
+  const root = project();
+  writeFileSync(join(root, "helpers.ts"), "export function imported() {}");
+  writeFileSync(join(root, "main.ts"), `import { imported } from './helpers';
+   function helper() {}
+   function outer() { function helper() {} helper(); }
+   function other() { const imported = () => {}; imported(); }
+   function dynamic(helper: () => void) { helper(); }
+   function sibling() { function hidden() {} }
+   function unrelated() { hidden(); }`);
+  const result = extract(root, ["main.ts", "helpers.ts"]);
+  const graph = KnowledgeGraph.fromExtraction(result);
+  const calls = graph.edges.filter(e => e.relation === "calls").map(e => [graph.nodes.get(e.source)?.label, graph.nodes.get(e.target)?.label]);
+  assert.deepEqual(calls, [["outer", "outer.helper"], ["other", "other.imported"]]);
+  assert.ok(result.diagnostics.some(d => d.reason === "unresolved_reference" && d.message.includes("helper")));
+ });
+
+ it("binds repeated C# local names only inside their lexical owner", () => {
+  const root = project();
+  writeFileSync(join(root, "C.cs"), `class C {
+   void A() { void Local() {} Local(); }
+   void B() { void Local() {} Local(); }
+   void Unrelated() { Local(); }
+  }`);
+  const result = extract(root, ["C.cs"]);
+  const graph = KnowledgeGraph.fromExtraction(result);
+  const calls = graph.edges.filter(e => e.relation === "calls").map(e => [graph.nodes.get(e.source)?.label, graph.nodes.get(e.target)?.label]);
+  assert.deepEqual(calls, [["C.A", "C.A.Local@L2"], ["C.B", "C.B.Local@L3"]]);
+  assert.equal(result.diagnostics.length, 1);
  });
 
  it("leaves overloaded C# calls unresolved with a diagnostic instead of guessing", () => {

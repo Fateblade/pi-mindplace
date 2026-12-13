@@ -3,7 +3,7 @@ import { strict as assert } from "node:assert";
 import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { extract, EXTRACTION_CACHE_VERSION, MAX_SOURCE_FILE_SIZE, MAX_JSON_KEYS } from "../src/extract.ts";
+import { extract, extractAsync, EXTRACTION_CACHE_VERSION, MAX_SOURCE_FILE_SIZE, MAX_JSON_KEYS } from "../src/extract.ts";
 import { KnowledgeGraph } from "../src/graph.ts";
 
 const roots: string[] = [];
@@ -40,6 +40,22 @@ describe("extraction cache versions and diagnostics", () => {
   const graph = KnowledgeGraph.fromJSON(legacy);
   assert.equal(graph.nodes.size, 2); assert.equal(graph.edges.length, 1);
   assert.equal(graph.edges[0].relation, "calls");
+ });
+
+ it("commits async cache changes only after a completed pass and reuses the previous generation on cancellation", async () => {
+  const root = project(), cache = join(root, "cache"), cacheFile = join(cache, "cache.json");
+  const files = ["one.ts", "two.ts"];
+  for (const file of files) writeFileSync(join(root, file), "export function before() {}");
+  await extractAsync(root, files, cache);
+  const before = readFileSync(cacheFile, "utf8");
+  writeFileSync(join(root, files[0]), "export function after() {}");
+  const controller = new AbortController();
+  await assert.rejects(extractAsync(root, files, cache, false, () => controller.abort(), controller.signal), /cancelled/);
+  assert.equal(readFileSync(cacheFile, "utf8"), before);
+  const updated = await extractAsync(root, files, cache);
+  assert.equal(updated.cached, 1);
+  assert.equal(updated.extracted, 1);
+  assert.equal((await extractAsync(root, files, cache)).cached, 2);
  });
 
  it("removes deleted files from the persisted incremental cache", () => {

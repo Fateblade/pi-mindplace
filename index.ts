@@ -16,7 +16,7 @@ function graphGuidance(cwd: string): string {
 	const mapNote = process.env.PI_MINDPLACE_CONTEXT === "map"
 		? " PI_MINDPLACE_CONTEXT=map does not read an unverified graph; build and explicitly verify/query it to use graph content."
 		: "";
-	return `\n\n## Mind Place (optional navigation aid)\nFreshness: ${state}. Passive prompt guidance does not walk or read source files, hash source, or read/parse graph bytes. Use mindplace status or an explicit query/explain to verify before graph results.${mapNote} Graph use and build are optional; inspect source directly when useful.\n`;
+	return `\n\n## Mind Place (optional navigation aid)\nFreshness: ${state}. ${graphExists ? "Use mindplace_query to find related symbols or mindplace_explain to trace callers and callees. Both verify freshness before returning results." : "For cross-file navigation, mindplace_build can create a local graph."}${mapNote} Direct search and source inspection are always available.\n`;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -40,8 +40,14 @@ export default function (pi: ExtensionAPI) {
 				ctx.ui.notify(graphExists ? "Mind Place exists; freshness is not checked until explicit status/query/explain." : "No Mind Place yet. Building is optional; run mindplace_build if useful.", "info");
 				return;
 			}
-			if (args === "build" || args === "rebuild") pi.sendUserMessage("Run mindplace_build only if a graph refresh is useful.", { deliverAs: "steer" });
-			else pi.sendUserMessage(`Query the mind place if useful: "${args}"`, { deliverAs: "steer" });
+			const command = args.trim().toLowerCase();
+			if (command === "build" || command === "rebuild") {
+				const options = command === "rebuild" ? { force: true } : { update: true };
+				const result = await MindplaceBuildTool.execute("mindplace", options, new AbortController().signal, () => {}, ctx);
+				const text = result.content.find(block => block.type === "text")?.text;
+				const status = "status" in result.details ? result.details.status : "skipped";
+				ctx.ui.notify(text ?? `Mind Place: ${status}`, status === "complete" ? "info" : "warning");
+			} else pi.sendUserMessage(`Query the mind place for: ${args}`, { deliverAs: "steer" });
 		},
 	});
 }

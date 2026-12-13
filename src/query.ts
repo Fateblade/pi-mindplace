@@ -57,7 +57,7 @@ class TfIdfScorer {
 		if (normalizedQuestion && label === normalizedQuestion) score += 0.65;
 		else if (normalizedQuestion.length > 2 && label.includes(normalizedQuestion)) score += 0.3;
 		for (const token of queryTokens) if (label.includes(token)) score += 0.12;
-		const file = node.sourceFile.toLowerCase();
+		const file = node.sourceFile.replace(/\\/g, "/").toLowerCase();
 		if (node.type === "attribute" && !queryTokens.some(t => t === "attribute" || t === "attributes")) score *= 0.45;
 		if (/(^|[/.])(__tests__|tests?)([/.]|$)|\.(test|spec)\./.test(file) && !queryTokens.some(t => ["test", "tests", "spec", "fixture"].includes(t))) score *= 0.55;
 		return Math.min(1, score);
@@ -83,7 +83,7 @@ export function query(
 ): QueryResult {
 	if (!Number.isFinite(requestedBudget) || requestedBudget <= 0) throw new RangeError("budget must be a finite positive number of tokens");
 	if (!Number.isFinite(minScore) || minScore < 0 || minScore > 1) throw new RangeError("minScore must be between 0 and 1");
-	// The smallest useful response is 64 estimated tokens (including its heading/status).
+	// Reserve enough space for a heading, verification status and a small hit.
 	const budget = Math.max(160, Math.floor(requestedBudget));
 	if (!kg.nodes.size) {
 		const empty: QueryResult = { question, mode, nodes: [], edges: [], tokensUsed: 0, budget, coverage: 0, scope };
@@ -114,17 +114,20 @@ export function query(
 		};
 		walk(ranked[0][0], 0);
 	} else {
-		for (const [id] of ranked) {
-			addCandidate(id);
-			for (const neighbor of kg.adjacency.get(id) ?? []) {
-				if ((scored.get(neighbor) ?? 0) >= minScore * 0.5) addCandidate(neighbor);
-			}
+		// Rank direct matches first. Callers and callees need not share a single
+		// word with the requested symbol; keep them as explicitly unscored context.
+		for (const [id] of ranked) addCandidate(id);
+		const seeds = new Set(ranked.slice(0, 10).map(([id]) => id));
+		for (const edge of kg.edges) {
+			if (edge.relation !== "calls" && edge.relation !== "inherits") continue;
+			if (seeds.has(edge.source)) addCandidate(edge.target);
+			if (seeds.has(edge.target)) addCandidate(edge.source);
 		}
 	}
 
 	const selected: GraphNode[] = [];
 	const selectedIds = new Set<string>();
-	let truncated = candidates.length > 500;
+	const truncated = candidates.length > 500;
 	for (const id of candidates.slice(0, 500)) {
 		const node = kg.nodes.get(id);
 		if (!node) continue;
@@ -132,28 +135,22 @@ export function query(
 		selectedIds.add(id);
 	}
 
-	let result = makeResult(selected, selectedIds, scored, question, mode, budget, kg.nodes.size, truncated, kg, scope);
-	while (result.nodes.length && estimateQueryTokens(formatQueryResult(result)) > budget) {
-		const removed = result.nodes.pop()!;
-		selectedIds.delete(removed.id);
-		result.edges = result.edges.filter(edge => selectedIds.has(edge.source) && selectedIds.has(edge.target));
-		delete result.relevanceByNode?.[removed.id];
-		result.coverage = result.nodes.length / kg.nodes.size;
-		result.truncated = true;
-	}
-	for (let i = 0; i < 3; i++) {
-		result.tokensUsed = estimateQueryTokens(formatQueryResult(result));
-	}
-	while (result.nodes.length && estimateQueryTokens(formatQueryResult(result)) > budget) {
+	const result = makeResult(selected, selectedIds, scored, question, mode, budget, kg.nodes.size, truncated, kg, scope);
+	while (true) {
+		// Recompute when the printed count itself changes the response length.
+		let estimate = estimateQueryTokens(formatQueryResult(result));
+		while (estimate !== result.tokensUsed) {
+			result.tokensUsed = estimate;
+			estimate = estimateQueryTokens(formatQueryResult(result));
+		}
+		if (!result.nodes.length || estimate <= budget) return result;
 		const removed = result.nodes.pop()!;
 		selectedIds.delete(removed.id);
 		result.edges = result.edges.filter(edge => selectedIds.has(edge.source) && selectedIds.has(edge.target));
 		if (result.relevanceByNode) delete result.relevanceByNode[removed.id];
 		result.coverage = result.nodes.length / kg.nodes.size;
 		result.truncated = true;
-		result.tokensUsed = estimateQueryTokens(formatQueryResult(result));
 	}
-	return result;
 }
 
 function makeResult(

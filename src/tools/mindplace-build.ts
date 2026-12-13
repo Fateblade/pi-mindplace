@@ -19,7 +19,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { normalizeProjectRoot } from "../paths.ts";
 import { makeGraphMetadata, markBuildInProgress, clearBuildInProgress } from "../graph-file.ts";
-import type { ExtractionDiagnostic, GraphStats } from "../types.ts";
+import { CODE_EXTENSIONS, type ExtractionDiagnostic, type GraphStats } from "../types.ts";
 import { fileURLToPath } from "node:url";
 
 export type MindplaceBuildDetails =
@@ -153,14 +153,7 @@ export const MindplaceBuildTool = {
 			});
 			const detected = detect(root);
 			if (detected.files.length === 0) {
-				const exts = Object.keys({
-					".js": 1,
-					".ts": 1,
-					".py": 1,
-					".go": 1,
-					".sh": 1,
-					".json": 1,
-				}).join(", ");
+				const exts = Object.keys(CODE_EXTENSIONS).join(", ");
 				return {
 					content: [
 						{
@@ -284,7 +277,8 @@ export const MindplaceBuildTool = {
 					: `${extResult.extracted} extracted`;
 
 			const outputs: string[] = [
-				`🧠 **Mind Place built!**`,
+				`🧠 **Mind Place built${extResult.diagnostics.length ? " (partial)" : ""}!**`,
+				`Root: \`${root}\``,
 				``,
 				`| Metric | Value |`,
 				`|--------|-------|`,
@@ -328,7 +322,7 @@ export const MindplaceBuildTool = {
 
 			outputs.push(``);
 			outputs.push(
-				`Use \`mindplace_query\` to explore. Try: "What are the main modules?"`,
+				`Use \`mindplace_query\` to find symbols or \`mindplace_explain\` to inspect their callers and callees.`,
 			);
 
 			return {

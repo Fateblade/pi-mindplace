@@ -31,7 +31,9 @@ export interface ExtractionDiagnostic {
 export interface BindingReference {
 	file: string;
 	source: string;
-	kind: "call" | "base" | "import";
+	kind: "call" | "base" | "import" | "default_export";
+	/** Local module specifiers are cached without resolving the current project tree. */
+	importedName?: string;
 	target: string;
 	scope: string;
 	alias?: string;

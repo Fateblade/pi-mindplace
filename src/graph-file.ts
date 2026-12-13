@@ -5,7 +5,8 @@ import { detect } from "./detect.ts";
 import { graphFilePath } from "./paths.ts";
 import type { DetectResult } from "./types.ts";
 
-export const GRAPH_METADATA_VERSION = 3;
+// Older generations used lossy symbol IDs and cannot attest to current bindings.
+export const GRAPH_METADATA_VERSION = 4;
 export interface GraphMetadata {
 	schemaVersion: number;
 	root: string;
@@ -32,6 +33,19 @@ function readAndHashSource(path: string): { size: number; mtimeMs: number; sha25
 	if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ino !== after.ino) throw new Error(`Source changed during verification: ${path}`);
 	return { size: after.size, mtimeMs: after.mtimeMs, sha256: sha256(bytes) };
 }
+function validGraph(data: unknown): data is { nodes: unknown[]; edges: unknown[]; mindplace?: GraphMetadata } {
+	if (!data || typeof data !== "object" || !("nodes" in data) || !("edges" in data)) return false;
+	if (!Array.isArray(data.nodes) || !Array.isArray(data.edges)) return false;
+	const ids = new Set<string>();
+	for (const node of data.nodes) {
+		if (!node || typeof node.id !== "string" || !node.id || ids.has(node.id) ||
+			typeof node.label !== "string" || typeof node.type !== "string" || typeof node.sourceFile !== "string") return false;
+		ids.add(node.id);
+	}
+	return data.edges.every(edge => edge && ids.has(edge.source) && ids.has(edge.target) &&
+		typeof edge.relation === "string" && ["EXTRACTED", "INFERRED", "AMBIGUOUS"].includes(edge.confidence));
+}
+
 export interface InspectGraphDependencies {
 	detect?: typeof detect;
 	readSource?: typeof readAndHashSource;
@@ -70,8 +84,8 @@ export function inspectGraph(rootPath: string, dependencies: InspectGraphDepende
 			if (parsedGraphCache?.root === root && parsedGraphCache.path === path && parsedGraphCache.sha256 === graphHash) raw = parsedGraphCache.data;
 			else { raw = JSON.parse(bytes.toString("utf-8")); counters.graphParses++; parsedGraphCache = { root, path, sha256: graphHash, data: raw }; }
 		} catch (error) { return { path, status: "unknown", detail: `Graph load failed: ${String(error)}` }; }
-		if (!raw || typeof raw !== "object" || !Array.isArray((raw as any).nodes) || !Array.isArray((raw as any).edges)) return { path, status: "unknown", detail: "Incompatible graph JSON: expected nodes and edges arrays." };
-		const metadata = (raw as any).mindplace as GraphMetadata | undefined;
+		if (!validGraph(raw)) return { path, status: "unknown", detail: "Incompatible graph JSON: invalid nodes or edges." };
+		const metadata = raw.mindplace;
 		if (!metadata || metadata.schemaVersion !== GRAPH_METADATA_VERSION || metadata.scanComplete !== true || typeof metadata.root !== "string" || !metadata.inventory || typeof metadata.inventory !== "object" || Array.isArray(metadata.inventory)) {
 			return { path, status: "unknown", metadata, detail: "Legacy or incomplete freshness metadata; rebuild to establish status.", graphData: raw, graphHash };
 		}

@@ -92,6 +92,16 @@ describe("query", () => {
     assert.ok(hasEdge, "should include relationships between found nodes");
   });
 
+  it("shows callers and callees even when only the requested symbol matches", () => {
+    const result = query(sampleGraph(), "authenticateUser", 500, "bfs", 1);
+    const text = formatQueryResult(result);
+    assert.match(text, /JWTMiddleware —calls→ authenticateUser/);
+    assert.match(text, /authenticateUser —calls→ hashPassword/);
+    assert.match(text, /hashPassword \(function\) · connected context/);
+    assert.equal(result.tokensUsed, estimateQueryTokens(text));
+    assert.ok(result.tokensUsed <= result.budget);
+  });
+
   it("respects token budget", () => {
     const kg = sampleGraph();
     const small = query(kg, "auth", 500);

@@ -86,6 +86,21 @@ describe("freshness and deterministic retrieval fixtures", () => {
   assert.notEqual(changed.graphHash, first.graphHash);
  });
 
+ it("rejects malformed nodes, duplicate IDs, dangling edges and old binding generations even with a matching inventory", () => {
+  const root = project(); mkdirSync(join(root, "graph-out"));
+  const metadata = makeGraphMetadata(root, detect(root));
+  const node = { id: "one", label: "first", type: "function", sourceFile: "one.ts" };
+  for (const graph of [
+   { nodes: [null], edges: [] },
+   { nodes: [node, node], edges: [] },
+   { nodes: [node], edges: [{ source: "one", target: "missing", relation: "calls", confidence: "INFERRED" }] },
+   { nodes: [node], edges: [], mindplace: { ...metadata, schemaVersion: 3 } },
+  ]) {
+   writeFileSync(join(root, "graph-out", "graph.json"), JSON.stringify({ mindplace: metadata, ...graph }));
+   assert.equal(inspectGraph(root).status, "unknown");
+  }
+ });
+
  it("marks additions, deletions, and legacy graphs as stale or unknown", () => {
   const root = project(); writeFileSync(join(root, "one.ts"), "export const one = 1;"); mkdirSync(join(root, "graph-out"));
   const metadata = makeGraphMetadata(root, detect(root));
