@@ -1,142 +1,119 @@
-/**
- * mindplace_explain tool — explain a specific node in the graph
- */
+/** mindplace_explain — resolve an exact graph target or request explicit disambiguation. */
 
 import { Type } from "typebox";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { readFileSync, existsSync } from "node:fs";
-import { join } from "node:path";
-
+import type { AgentToolResult, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { normalizeProjectRoot } from "../paths.ts";
+import { inspectGraph, recordRanking, type GraphStatus } from "../graph-file.ts";
 import { KnowledgeGraph } from "../graph.ts";
 import type { GraphEdge } from "../types.ts";
 
-const OUT_DIR = "graph-out";
+export interface MindplaceExplainDetails {
+	status: GraphStatus | "matched" | "no_match" | "ambiguous" | "execution_error";
+	root: string;
+	graphPath: string;
+	detail?: string;
+	matchesFound?: number;
+	candidates?: Array<{ id: string; label: string; type: string; sourceFile: string; sourceLocation?: string }>;
+	nodeId?: string;
+	connections?: number;
+	matchesTotal?: number;
+	error?: string;
+}
 
 export const MindplaceExplainTool = {
-  name: "mindplace_explain",
-  label: "Explain Mind Place Node",
-  description:
-    "Get detailed information about a specific entity (function, class, module) in the codebase — its connections, where it's defined, and what it depends on.",
-  promptSnippet: "Explain a code entity and its connections",
-  parameters: Type.Object({
-    name: Type.String({
-      description: "Name of the function, class, or module to explain",
-    }),
-  }),
-  async execute(
-    _toolCallId: string,
-    params: { name: string },
-    _signal: AbortSignal,
-    _onUpdate: (update: unknown) => void,
-    ctx: ExtensionContext,
-  ) {
-    const graphPath = join(ctx.cwd, OUT_DIR, "graph.json");
-
-    if (!existsSync(graphPath)) {
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: `No knowledge graph found. Run mindplace_build first.`,
-          },
-        ],
-        details: { graphExists: false },
-        isError: true,
-      };
-    }
-
-    try {
-      const raw = JSON.parse(readFileSync(graphPath, "utf-8"));
-      const kg = KnowledgeGraph.fromJSON(raw);
-
-      // Find matching nodes
-      const searchLower = params.name.toLowerCase();
-      const matches = [...kg.nodes.values()].filter(
-        n => n.label.toLowerCase().includes(searchLower) || n.id.toLowerCase().includes(searchLower),
-      );
-
-      if (matches.length === 0) {
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: `No entity matching "${params.name}" found in the knowledge graph.`,
-            },
-          ],
-          details: { matchesFound: 0 },
-        };
-      }
-
-      // Build explanation for top match
-      const node = matches[0];
-      const neighbors = kg.adjacency.get(node.id) ?? new Set();
-
-      // Find edges connected to this node
-      const connectedEdges: GraphEdge[] = kg.edges.filter(
-        e => e.source === node.id || e.target === node.id,
-      );
-
-      // Group edges by relation
-      const byRelation = new Map<string, string[]>();
-      for (const edge of connectedEdges) {
-        const otherId = edge.source === node.id ? edge.target : edge.source;
-        const otherNode = kg.nodes.get(otherId);
-        if (!otherNode) continue;
-
-        const direction = edge.source === node.id ? "→" : "←";
-        const label = `${direction} **${otherNode.label}** (${otherNode.type}) _${edge.confidence}_`;
-        const rel = edge.relation;
-        const group = byRelation.get(rel) ?? [];
-        group.push(label);
-        byRelation.set(rel, group);
-      }
-
-      const lines = [
-        `## ${node.label} (${node.type})`,
-        `- **File:** \`${node.sourceFile}\`${node.sourceLocation ? ` ${node.sourceLocation}` : ""}`,
-        `- **Community:** ${node.community ?? "—"}`,
-        `- **Connections:** ${neighbors.size}`,
-      ];
-
-      if (node.description) {
-        lines.push(`- **Description:** ${node.description}`);
-      }
-
-      lines.push("");
-
-      if (byRelation.size > 0) {
-        lines.push("### Relationships");
-        for (const [relation, items] of byRelation) {
-          lines.push(`#### ${relation} (${items.length})`);
-          for (const item of items.slice(0, 15)) {
-            lines.push(`- ${item}`);
-          }
-          if (items.length > 15) {
-            lines.push(`  _... and ${items.length - 15} more_`);
-          }
-          lines.push("");
-        }
-      }
-
-      return {
-        content: [{ type: "text" as const, text: lines.join("\n") }],
-        details: {
-          nodeId: node.id,
-          connections: neighbors.size,
-          matchesTotal: matches.length,
-        },
-      };
-    } catch (err) {
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: `Failed to explain: ${err instanceof Error ? err.message : String(err)}`,
-          },
-        ],
-        details: { error: String(err) },
-        isError: true,
-      };
-    }
-  },
+	name: "mindplace_explain",
+	label: "Explain Mind Place Node",
+	description: "Explain one graph entity. Prefer exact node IDs or qualified labels. If names collide, use file/type filters; graph source should still be inspected to verify implementation.",
+	promptSnippet: "Explain a code entity and its connections",
+	parameters: Type.Object({
+		name: Type.String({ description: "Exact node ID, qualified label, symbol label, or file path" }),
+		path: Type.Optional(Type.String({ description: "Project root; defaults to current working directory" })),
+		file: Type.Optional(Type.String({ description: "Restrict candidates to this source file/path" })),
+		type: Type.Optional(Type.String({ description: "Restrict candidates to this node type (for example function, class, file)" })),
+	}),
+	async execute(
+		_toolCallId: string,
+		params: { name: string; path?: string; file?: string; type?: string },
+		_signal: AbortSignal,
+		_onUpdate: (update: unknown) => void,
+		ctx: ExtensionContext,
+	): Promise<AgentToolResult<MindplaceExplainDetails>> {
+		const root = normalizeProjectRoot(ctx.cwd, params.path);
+		const inspected = inspectGraph(root);
+		if (inspected.status !== "verified_current" || inspected.graphData === undefined) {
+			return {
+				content: [{ type: "text" as const, text: inspected.status === "not_built"
+					? `No graph exists for root \`${root}\`. Inspect source directly or run \`mindplace_build path="${root}"\`.`
+					: `Graph at \`${inspected.path}\` is ${inspected.status}: ${inspected.detail ?? "Invalid graph format."} No graph results were returned. Inspect source directly or refresh with \`mindplace_build path="${root}" update=true\`.` }],
+				details: { status: inspected.status, root, graphPath: inspected.path, detail: inspected.detail },
+				isError: inspected.status === "unknown" || inspected.status === "verification_in_progress",
+			};
+		}
+		try {
+			const raw = inspected.graphData;
+			const kg = KnowledgeGraph.fromJSON(raw as Parameters<typeof KnowledgeGraph.fromJSON>[0]);
+			const name = params.name.trim();
+			const fileFilter = params.file?.replace(/\\/g, "/").toLowerCase();
+			const candidates = [...kg.nodes.values()].filter(node => {
+				if (params.type && node.type.toLowerCase() !== params.type.toLowerCase()) return false;
+				if (fileFilter) {
+					const source = node.sourceFile.replace(/\\/g, "/").toLowerCase();
+					if (source !== fileFilter && !source.endsWith(`/${fileFilter}`)) return false;
+				}
+				return true;
+			});
+			const key = name.toLowerCase();
+			const fileName = key.replace(/\\/g, "/");
+			let matches = candidates.filter(node => node.id === name);
+			if (!matches.length) matches = candidates.filter(node => node.id.toLowerCase() === key);
+			if (!matches.length) matches = candidates.filter(node => node.type !== "file" && node.label.toLowerCase() === key);
+			if (!matches.length) matches = candidates.filter(node => node.type === "file" && node.sourceFile.replace(/\\/g, "/").toLowerCase() === fileName);
+			if (!matches.length) matches = candidates.filter(node => node.type !== "file" && node.label.toLowerCase().endsWith(`.${key}`));
+			if (!matches.length && key) matches = candidates.filter(node => node.type !== "file" && node.label.toLowerCase().includes(key));
+			recordRanking();
+			const sorted = matches.sort((a, b) => a.id.localeCompare(b.id));
+			if (!sorted.length) {
+				return {
+					content: [{ type: "text" as const, text: `No entity matching \"${name}\"${params.file ? ` in ${params.file}` : ""}${params.type ? ` of type ${params.type}` : ""} found in graph \`${inspected.path}\` (status: ${inspected.status}). Try an exact node ID, qualified label, file/type filter, or direct source search.` }],
+					details: { status: "no_match", root, graphPath: inspected.path, matchesFound: 0 },
+				};
+			}
+			if (sorted.length > 1) {
+				const list = sorted.slice(0, 12).map(candidate => `- \`${candidate.id}\` — ${candidate.label} (${candidate.type}), ${candidate.sourceFile}${candidate.sourceLocation ? ` ${candidate.sourceLocation}` : ""}`).join("\n");
+				return {
+					content: [{ type: "text" as const, text: `Ambiguous entity \"${name}\" (${sorted.length} candidates). Narrow with file= or type=, or call again with an exact node ID:\n${list}${sorted.length > 12 ? `\n- … ${sorted.length - 12} more candidates` : ""}` }],
+					details: { status: "ambiguous", root, graphPath: inspected.path, matchesFound: sorted.length, candidates: sorted.slice(0, 12).map(candidate => ({ id: candidate.id, label: candidate.label, type: candidate.type, sourceFile: candidate.sourceFile, sourceLocation: candidate.sourceLocation })) },
+				};
+			}
+			const node = sorted[0];
+			const connectedEdges: GraphEdge[] = kg.edges.filter(edge => edge.source === node.id || edge.target === node.id);
+			const byRelation = new Map<string, string[]>();
+			for (const edge of connectedEdges) {
+				const other = kg.nodes.get(edge.source === node.id ? edge.target : edge.source);
+				if (!other) continue;
+				const direction = edge.source === node.id ? "→" : "←";
+				const group = byRelation.get(edge.relation) ?? [];
+				group.push(`${direction} **${other.label}** (${other.type}) _${edge.confidence}_ — \`${other.sourceFile}\`${other.sourceLocation ? ` ${other.sourceLocation}` : ""}`);
+				byRelation.set(edge.relation, group);
+			}
+			const lines = [
+				`## ${node.label} (${node.type})`,
+				`- **Graph:** \`${inspected.path}\` (root \`${root}\`, status: ${inspected.status})`,
+				`- **ID:** \`${node.id}\``,
+				`- **File:** \`${node.sourceFile}\`${node.sourceLocation ? ` ${node.sourceLocation}` : ""}`,
+				`- **Connections:** ${connectedEdges.length}`,
+			];
+			if (node.description) lines.push(`- **Description:** ${node.description}`);
+			for (const [relation, items] of byRelation) {
+				lines.push("", `### ${relation} (${items.length})`, ...items.slice(0, 15).map(item => `- ${item}`));
+				if (items.length > 15) lines.push(`- … ${items.length - 15} additional connections omitted`);
+			}
+			return {
+				content: [{ type: "text" as const, text: lines.join("\n") }],
+				details: { status: "matched", root, graphPath: inspected.path, nodeId: node.id, connections: connectedEdges.length, matchesTotal: sorted.length },
+			};
+		} catch (error) {
+			return { content: [{ type: "text" as const, text: `Failed to explain graph at \`${inspected.path}\`: ${String(error)}` }], details: { status: "execution_error", root, graphPath: inspected.path, error: String(error) }, isError: true };
+		}
+	},
 };

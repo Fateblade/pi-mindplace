@@ -5,7 +5,7 @@
 import { describe, it } from "node:test";
 import { strict as assert } from "node:assert";
 import { KnowledgeGraph } from "../src/graph.ts";
-import { query, formatQueryResult } from "../src/query.ts";
+import { query, formatQueryResult, estimateQueryTokens } from "../src/query.ts";
 import type { ExtractionResult } from "../src/types.ts";
 
 function sampleGraph(): KnowledgeGraph {
@@ -92,6 +92,16 @@ describe("query", () => {
     assert.ok(hasEdge, "should include relationships between found nodes");
   });
 
+  it("shows callers and callees even when only the requested symbol matches", () => {
+    const result = query(sampleGraph(), "authenticateUser", 500, "bfs", 1);
+    const text = formatQueryResult(result);
+    assert.match(text, /JWTMiddleware —calls→ authenticateUser/);
+    assert.match(text, /authenticateUser —calls→ hashPassword/);
+    assert.match(text, /hashPassword \(function\) · connected context/);
+    assert.equal(result.tokensUsed, estimateQueryTokens(text));
+    assert.ok(result.tokensUsed <= result.budget);
+  });
+
   it("respects token budget", () => {
     const kg = sampleGraph();
     const small = query(kg, "auth", 500);
@@ -116,7 +126,9 @@ describe("query", () => {
     const result = query(kg, "anything", 1000);
 
     assert.equal(result.nodes.length, 0);
-    assert.equal(result.tokensUsed, 0);
+    assert.ok(result.tokensUsed > 0, "formatted empty responses still have an output-size estimate");
+    assert.equal(result.tokensUsed, estimateQueryTokens(formatQueryResult(result)));
+    assert.ok(result.tokensUsed <= result.budget);
   });
 
   it("returns empty for unrelated query", () => {

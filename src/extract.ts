@@ -1,675 +1,467 @@
-/**
- * AST extraction using tree-sitter with SHA256 caching.
- *
- * Supports: JavaScript, TypeScript, Python, Go, Bash, JSON
- * Each file is hashed — unchanged files skip re-extraction.
- */
+/// <reference types="node" />
+/// <reference path="./tree-sitter-typescript.d.ts" />
 
+/** Conservative tree-sitter extraction with a versioned, content-addressed cache. */
 import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync } from "node:fs";
-import { resolve, join, dirname } from "node:path";
+import { resolve, join, posix } from "node:path";
 import { createHash } from "node:crypto";
 import Parser from "tree-sitter";
-// @ts-expect-error WASM
 import JavaScript from "tree-sitter-javascript";
-// @ts-expect-error WASM
 import TsLang from "tree-sitter-typescript/bindings/node/typescript.js";
-// @ts-expect-error WASM
 import TsxLang from "tree-sitter-typescript/bindings/node/tsx.js";
-// @ts-expect-error WASM
 import Python from "tree-sitter-python";
-// @ts-expect-error WASM
 import Go from "tree-sitter-go";
-// @ts-expect-error WASM
 import Bash from "tree-sitter-bash";
-// @ts-expect-error WASM
+import CSharp from "tree-sitter-c-sharp";
 import Json from "tree-sitter-json";
-// @ts-expect-error WASM
 import Java from "tree-sitter-java";
-// @ts-expect-error WASM
 import Rust from "tree-sitter-rust";
-// @ts-expect-error WASM
 import Cpp from "tree-sitter-cpp";
-// @ts-expect-error WASM
 import Ruby from "tree-sitter-ruby";
-// @ts-expect-error WASM
-import Kotlin from "tree-sitter-kotlin";
-// @ts-expect-error WASM
+import Kotlin from "@sengac/tree-sitter-kotlin";
 import Scala from "tree-sitter-scala";
-
-import type { ExtractionResult, GraphEdge, GraphNode } from "./types.ts";
+import type { BindingReference, ExtractionDiagnostic, ExtractionResult, GraphEdge, GraphNode } from "./types.ts";
 import { CODE_EXTENSIONS } from "./types.ts";
 
 const parser = new Parser();
-
-const GRAMMARS: Record<string, { grammar: Parser.Language; exts: Set<string> }> = {
-  javascript: { grammar: JavaScript as unknown as Parser.Language, exts: new Set([".js", ".mjs", ".cjs"]) },
-  typescript: { grammar: TsLang as unknown as Parser.Language, exts: new Set([".ts", ".mts", ".cts"]) },
-  tsx: { grammar: TsxLang as unknown as Parser.Language, exts: new Set([".tsx", ".jsx"]) },
-  python: { grammar: Python as unknown as Parser.Language, exts: new Set([".py", ".pyi"]) },
-  go: { grammar: Go as unknown as Parser.Language, exts: new Set([".go"]) },
-  bash: { grammar: Bash as unknown as Parser.Language, exts: new Set([".sh", ".bash", ".zsh"]) },
-  json: { grammar: Json as unknown as Parser.Language, exts: new Set([".json"]) },
-  java: { grammar: Java as unknown as Parser.Language, exts: new Set([".java"]) },
-  rust: { grammar: Rust as unknown as Parser.Language, exts: new Set([".rs"]) },
-  cpp: { grammar: Cpp as unknown as Parser.Language, exts: new Set([".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx"]) },
-  ruby: { grammar: Ruby as unknown as Parser.Language, exts: new Set([".rb"]) },
-  kotlin: { grammar: Kotlin as unknown as Parser.Language, exts: new Set([".kt", ".kts"]) },
-  scala: { grammar: Scala as unknown as Parser.Language, exts: new Set([".scala", ".sc"]) },
+type Grammar = NonNullable<Parameters<Parser["setLanguage"]>[0]>;
+const GRAMMARS: Record<string, { grammar: Grammar; exts: Set<string> }> = {
+ javascript: { grammar: JavaScript as Grammar, exts: new Set([".js", ".mjs", ".cjs"]) },
+ typescript: { grammar: TsLang as Grammar, exts: new Set([".ts", ".mts", ".cts"]) },
+ tsx: { grammar: TsxLang as Grammar, exts: new Set([".tsx", ".jsx"]) },
+ python: { grammar: Python as Grammar, exts: new Set([".py", ".pyi"]) },
+ go: { grammar: Go as Grammar, exts: new Set([".go"]) },
+ bash: { grammar: Bash as Grammar, exts: new Set([".sh", ".bash", ".zsh"]) },
+ csharp: { grammar: CSharp as Grammar, exts: new Set([".cs"]) },
+ json: { grammar: Json as Grammar, exts: new Set([".json"]) },
+ java: { grammar: Java as Grammar, exts: new Set([".java"]) },
+ rust: { grammar: Rust as Grammar, exts: new Set([".rs"]) },
+ cpp: { grammar: Cpp as Grammar, exts: new Set([".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx"]) },
+ ruby: { grammar: Ruby as Grammar, exts: new Set([".rb"]) },
+ kotlin: { grammar: Kotlin as Grammar, exts: new Set([".kt", ".kts"]) },
+ scala: { grammar: Scala as Grammar, exts: new Set([".scala", ".sc"]) },
 };
-
-// ── SHA256 Cache ──────────────────────────────────────────────────────────────
-
-function fileHash(absPath: string): string {
-  return createHash("sha256").update(readFileSync(absPath)).digest("hex").slice(0, 16);
+// Invalidate cached import endpoints, shadowed call targets and lossy file identities.
+export const EXTRACTION_CACHE_VERSION = "extract-schema-8/tree-sitter-0.21-grammars-lock-1";
+export const MAX_SOURCE_FILE_SIZE = 1_000_000;
+export const MAX_JSON_KEYS = 20;
+interface CacheEntry { hash: string; version: string; nodes: GraphNode[]; edges: GraphEdge[]; diagnostics?: ExtractionDiagnostic[]; bindingReferences?: BindingReference[] }
+function fileHash(data: Buffer): string { return createHash("sha256").update(data).digest("hex").slice(0, 16); }
+function loadCache(dir: string): Map<string, CacheEntry> {
+ const map = new Map<string, CacheEntry>(); const path = join(dir, "cache.json");
+ if (!existsSync(path)) return map;
+ try { const obj = JSON.parse(readFileSync(path, "utf8")); for (const [key, value] of Object.entries(obj)) map.set(key, value as CacheEntry); } catch { /* corrupt cache is a miss */ }
+ return map;
 }
-
-interface CacheEntry {
-  hash: string;
-  nodes: GraphNode[];
-  edges: GraphEdge[];
+function saveCache(dir: string, map: Map<string, CacheEntry>): void {
+ mkdirSync(dir, { recursive: true }); const obj: Record<string, CacheEntry> = {};
+ for (const [key, entry] of map) obj[key] = entry;
+ writeFileSync(join(dir, "cache.json"), JSON.stringify(obj, null, 2), "utf8");
 }
-
-function loadCache(cacheDir: string): Map<string, CacheEntry> {
-  const cache = new Map<string, CacheEntry>();
-  const cacheFile = join(cacheDir, "cache.json");
-  if (!existsSync(cacheFile)) return cache;
-  try {
-    const data = JSON.parse(readFileSync(cacheFile, "utf-8"));
-    for (const [file, entry] of Object.entries(data) as [string, CacheEntry][]) {
-      cache.set(file, entry);
-    }
-  } catch { /* ignore corrupt cache */ }
-  return cache;
-}
-
-function saveCache(cacheDir: string, cache: Map<string, CacheEntry>): void {
-  mkdirSync(cacheDir, { recursive: true });
-  const obj: Record<string, CacheEntry> = {};
-  for (const [k, v] of cache) obj[k] = v;
-  writeFileSync(join(cacheDir, "cache.json"), JSON.stringify(obj, null, 2), "utf-8");
-}
-
-// ── Node ID helpers ───────────────────────────────────────────────────────────
-
 function nodeId(file: string, name: string): string {
-  const clean = file.replace(/[\\/]/g, "_").replace(/\.[^.]+$/, "");
-  const safeName = name.replace(/[^a-zA-Z0-9_$]/g, "_");
-  return `${clean}_${safeName}`;
+ // Keep extensions and path boundaries: src/a.ts, src_a.ts and src/a.js are distinct.
+ return `${file.replace(/\\/g, "/")}#${name}`;
+}
+function pickGrammar(file: string): Grammar | null { const ext = file.slice(file.lastIndexOf(".")); for (const item of Object.values(GRAMMARS)) if (item.exts.has(ext)) return item.grammar; return null; }
+function loc(node: Parser.SyntaxNode): string { return `L${node.startPosition.row + 1}`; }
+function locKey(node: Parser.SyntaxNode): string { return `${loc(node)}C${node.startPosition.column + 1}`; }
+function makeFileNode(file: string): GraphNode { return { id: fileIdFor(file), label: file, type: "file", sourceFile: file }; }
+function fileIdFor(file: string): string { return nodeId(file, "<file>"); }
+function addSimpleNode(file: string, nodes: GraphNode[], edges: GraphEdge[], name: string, type: string, syntax: Parser.SyntaxNode, parentId = fileIdFor(file), identity = name): string {
+ const id = nodeId(file, identity);
+ if (!nodes.some(node => node.id === id)) nodes.push({ id, label: name, type, sourceFile: file, sourceLocation: loc(syntax) });
+ if (!edges.some(edge => edge.source === parentId && edge.target === id && edge.relation === "contains")) edges.push({ source: parentId, target: id, relation: "contains", confidence: "EXTRACTED" });
+ return id;
+}
+function parameterNames(owner: Parser.SyntaxNode): Set<string> {
+ const names = new Set<string>();
+ for (let current: Parser.SyntaxNode | null = owner; current; current = current.parent) {
+  const single = current.childForFieldName("parameter");
+  if (single?.type === "identifier") names.add(single.text);
+  for (const parameter of current.childForFieldName("parameters")?.namedChildren ?? []) {
+   const pattern = parameter.childForFieldName("pattern") ?? parameter.childForFieldName("name") ?? parameter;
+   if (pattern.type === "identifier") names.add(pattern.text);
+  }
+ }
+ return names;
 }
 
-function pickGrammar(file: string): Parser.Language | null {
-  const ext = file.includes(".") ? file.slice(file.lastIndexOf(".")) : "";
-  for (const lang of Object.values(GRAMMARS)) {
-    if (lang.exts.has(ext)) return lang.grammar;
+function callExpressions(root: Parser.SyntaxNode, ownerId: string, file: string, edges: GraphEdge[], diagnostics?: ExtractionDiagnostic[]): void {
+ const parameters = diagnostics ? parameterNames(root) : undefined;
+ function visit(node: Parser.SyntaxNode, top: boolean): void {
+  if (!top && ["function_declaration", "generator_function_declaration", "function_expression", "generator_function", "arrow_function", "method_definition", "class", "local_function_statement"].includes(node.type)) return;
+  if (["call_expression", "invocation_expression", "method_invocation"].includes(node.type)) {
+   const callee = node.childForFieldName?.("function") ?? node.childForFieldName?.("name") ?? node.firstNamedChild;
+   if (callee && parameters?.has(callee.text.split(".")[0])) {
+    diagnostics?.push({ file, reason: "unresolved_reference", referenceStatus: "dynamic", message: `Call target ${callee.text} depends on a parameter at ${loc(node)}.` });
+   } else if (callee) edges.push({ source: ownerId, target: nodeId(file, callee.text), relation: "calls", confidence: "INFERRED", confidenceScore: 0.85 });
   }
-  return null;
+  for (const child of node.namedChildren) visit(child, false);
+ }
+ visit(root, true);
 }
 
-// ── JS/TS Extraction ──────────────────────────────────────────────────────────
-
-function extractJS_TS(filePath: string, source: string, root: string, tree: Parser.Tree): ExtractionResult {
-  const nodes: GraphNode[] = [];
-  const edges: GraphEdge[] = [];
-  const seenIds = new Set<string>();
-
-  const fileNodeId = nodeId(filePath, "file");
-  nodes.push({ id: fileNodeId, label: filePath, type: "file", sourceFile: filePath });
-  seenIds.add(fileNodeId);
-
-  function addNode(name: string, type: string, node: Parser.SyntaxNode): string {
-    const id = nodeId(filePath, name);
-    if (seenIds.has(id)) return id;
-    seenIds.add(id);
-    const loc = `L${node.startPosition.row + 1}`;
-    let description: string | undefined;
-    const prev = node.previousNamedSibling;
-    if (prev?.type === "comment" && (prev.text.startsWith("/**") || prev.text.startsWith("///"))) {
-      description = prev.text.replace(/^\/\*\*\s*/, "").replace(/^\/\/[!/]\s*/, "")
-        .replace(/\s*\*\/$/, "").replace(/\n\s*\*\s?/g, " ")
-        .replace(/\s+/g, " ").trim().slice(0, 200);
-    }
-    nodes.push({ id, label: name, type, sourceFile: filePath, sourceLocation: loc, description });
-    edges.push({ source: fileNodeId, target: id, relation: "contains", confidence: "EXTRACTED" });
-    return id;
+function extractTsJs(file: string, tree: Parser.Tree): ExtractionResult {
+ const diagnostics: ExtractionDiagnostic[] = [];
+ const bindingReferences: BindingReference[] = [];
+ const nodes: GraphNode[] = [makeFileNode(file)]; const edges: GraphEdge[] = []; const fileId = fileIdFor(file);
+ function walk(node: Parser.SyntaxNode, ownerId = fileId, ownerLabel = ""): void {
+  const type = node.type;
+  const unsupported = type === "generator_function" ? "generator function expression" : type === "class" ? "class expression" : type === "method_definition" && node.parent?.type === "object" ? "object literal method" : "";
+  if (unsupported) {
+   diagnostics.push({ file, reason: "unsupported_callable", message: `Unsupported callable form (${unsupported}) at ${loc(node)}: calls inside it are not attributed to a callable owner.` });
+   return;
   }
-
-  function walk(node: Parser.SyntaxNode): void {
-    const t = node.type;
-
-    if (t === "function_declaration" || t === "generator_function_declaration") {
-      const name = node.childForFieldName?.("name")?.text ?? node.descendantsOfType("identifier")[0]?.text ?? "anonymous";
-      const id = addNode(name, "function", node);
-      for (const call of node.descendantsOfType("call_expression")) {
-        const callee = call.childForFieldName?.("function");
-        if (callee) {
-          edges.push({ source: id, target: nodeId(filePath, callee.text), relation: "calls", confidence: "INFERRED", confidenceScore: 0.85 });
-        }
-      }
-      return;
-    }
-
-    if (t === "class_declaration") {
-      const name = node.childForFieldName?.("name")?.text ?? node.descendantsOfType("identifier")[0]?.text ?? "AnonymousClass";
-      const id = addNode(name, "class", node);
-      for (const hc of node.children) {
-        if (hc.type === "class_heritage") {
-          for (const cls of hc.descendantsOfType("identifier")) {
-            edges.push({ source: id, target: nodeId(filePath, cls.text), relation: "inherits", confidence: "EXTRACTED" });
-          }
-        }
-      }
-      for (const body of node.children) {
-        if (body.type === "class_body") {
-          for (const mem of body.children) {
-            if (mem.type === "method_definition" || mem.type === "public_field_definition") {
-              const mn = mem.childForFieldName?.("name")?.text ?? "unknown";
-              const mid = addNode(`${name}.${mn}`, "method", mem);
-              edges.push({ source: id, target: mid, relation: "contains", confidence: "EXTRACTED" });
-            }
-          }
-        }
-      }
-      return;
-    }
-
-    if (t === "variable_declaration") {
-      for (const ch of node.children) {
-        if (ch.type === "variable_declarator") {
-          const vn = ch.childForFieldName?.("name")?.text;
-          const val = ch.childForFieldName?.("value");
-          if (vn && val && (val.type === "arrow_function" || val.type === "function_expression")) {
-            addNode(vn, "function", node);
-          } else if (vn && (node.parent?.type === "export_statement" || node.parent?.type === "program")) {
-            addNode(vn, "variable", node);
-          }
-        }
-      }
-      return;
-    }
-
-    if (t === "interface_declaration") {
-      const name = node.childForFieldName?.("name")?.text ?? "AnonymousInterface";
-      addNode(name, "interface", node);
-      return;
-    }
-
-    if (t === "type_alias_declaration") {
-      const name = node.childForFieldName?.("name")?.text ?? "AnonymousType";
-      addNode(name, "type", node);
-      return;
-    }
-
-    if (t === "import_statement") {
-      const spec = node.childForFieldName?.("source");
-      if (spec) {
-        const modPath = spec.text.replace(/^["']|["']$/g, "");
-        if (modPath.startsWith(".")) {
-          const targetFile = resolveModulePath(filePath, modPath, root);
-          if (targetFile) {
-            const tgtId = nodeId(targetFile, "file");
-            edges.push({ source: fileNodeId, target: tgtId, relation: "imports", confidence: "EXTRACTED" });
-            const clause = node.childForFieldName?.("import_clause");
-            if (clause) {
-              for (const ispec of clause.descendantsOfType("import_specifier")) {
-                const iname = ispec.childForFieldName?.("name")?.text;
-                if (iname) edges.push({ source: fileNodeId, target: nodeId(targetFile, iname), relation: "imports", confidence: "INFERRED", confidenceScore: 0.95 });
-              }
-            }
-          }
-        }
-      }
-      return;
-    }
-
-    for (const child of node.children) walk(child);
+  if (["function_declaration", "generator_function_declaration"].includes(type)) {
+   const shortName = node.childForFieldName?.("name")?.text ?? "anonymous"; const label = ownerLabel ? `${ownerLabel}.${shortName}` : shortName;
+   const id = addSimpleNode(file, nodes, edges, label, "function", node, ownerId, ownerLabel ? `${label}@${locKey(node)}` : label);
+   callExpressions(node, id, file, edges, diagnostics); for (const child of node.namedChildren) walk(child, id, label); return;
   }
-
-  walk(tree.rootNode);
-  return { nodes, edges };
+  if (["arrow_function", "function_expression"].includes(type)) {
+   const declarator = node.parent?.type === "variable_declarator" ? node.parent : undefined;
+   const shortName = declarator?.childForFieldName?.("name")?.text ?? node.childForFieldName?.("name")?.text ?? `anonymous@${loc(node)}`;
+   const label = ownerLabel ? `${ownerLabel}.${shortName}` : shortName;
+   const id = addSimpleNode(file, nodes, edges, label, "function", declarator ?? node, ownerId, `${label}@${locKey(node)}`);
+   callExpressions(node, id, file, edges, diagnostics); for (const child of node.namedChildren) walk(child, id, label); return;
+  }
+  if (type === "class_declaration" || type === "abstract_class_declaration") {
+   const name = node.childForFieldName?.("name")?.text ?? "AnonymousClass"; const label = ownerLabel ? `${ownerLabel}.${name}` : name; const id = addSimpleNode(file, nodes, edges, label, "class", node, ownerId, `${label}@${locKey(node)}`);
+   for (const heritage of node.children.filter(child => child.type === "class_heritage")) for (const ident of heritage.descendantsOfType("identifier")) edges.push({ source: id, target: nodeId(file, ident.text), relation: "inherits", confidence: "EXTRACTED" });
+   const body = node.namedChildren.find(child => child.type === "class_body");
+   for (const member of body?.namedChildren ?? []) if (["method_definition", "public_field_definition"].includes(member.type)) {
+    const memberName = member.childForFieldName?.("name")?.text ?? "unknown"; const memberLabel = `${label}.${memberName}`; const mid = addSimpleNode(file, nodes, edges, memberLabel, "method", member, id, `${memberLabel}@${locKey(member)}`);
+    callExpressions(member, mid, file, edges, diagnostics); for (const child of member.namedChildren) walk(child, mid, memberLabel);
+   }
+   return;
+  }
+  if (type === "variable_declaration" || type === "lexical_declaration") {
+   for (const decl of node.namedChildren) if (decl.type === "variable_declarator") {
+    const name = decl.childForFieldName?.("name")?.text; const value = decl.childForFieldName?.("value");
+    if (value && ["class", "object"].includes(value.type)) walk(value, ownerId, ownerLabel);
+    if (value && ["arrow_function", "function_expression"].includes(value.type)) walk(value, ownerId, ownerLabel);
+    else if (name && ["program", "export_statement"].includes(node.parent?.type ?? "")) addSimpleNode(file, nodes, edges, name, "variable", decl, ownerId, `${ownerLabel ? `${ownerLabel}.` : ""}${name}@${loc(decl)}`);
+   }
+   return;
+  }
+  if (type === "interface_declaration" || type === "type_alias_declaration" || type === "enum_declaration") {
+   const name = node.childForFieldName?.("name")?.text; if (name) addSimpleNode(file, nodes, edges, name, type === "interface_declaration" ? "interface" : type === "enum_declaration" ? "enum" : "type", node, ownerId); return;
+  }
+  if (type === "export_statement" && node.children.some(child => child.type === "default")) {
+   const value = node.childForFieldName("value");
+   const target = value?.type === "identifier" ? value.text : node.childForFieldName("declaration")?.childForFieldName("name")?.text;
+   if (target) bindingReferences.push({ kind: "default_export", file, source: fileId, scope: "", target });
+  }
+  if (type === "import_statement") {
+   const target = node.childForFieldName("source")?.text.slice(1, -1);
+   if (!target?.startsWith(".")) return;
+   const ref: BindingReference = { kind: "import", file, source: fileId, scope: "", target };
+   bindingReferences.push(ref);
+   const clause = node.namedChildren.find(child => child.type === "import_clause");
+   for (const item of clause?.namedChildren ?? []) {
+    if (item.type === "identifier") bindingReferences.push({ ...ref, importedName: "default", alias: item.text });
+    if (item.type === "namespace_import") bindingReferences.push({ ...ref, importedName: "*", alias: item.lastNamedChild?.text });
+    if (item.type === "named_imports") for (const spec of item.namedChildren) {
+     const importedName = spec.childForFieldName("name")?.text;
+     if (importedName) bindingReferences.push({ ...ref, importedName, alias: spec.childForFieldName("alias")?.text ?? importedName });
+    }
+   }
+   return;
+  }
+  for (const child of node.namedChildren) walk(child, ownerId, ownerLabel);
+ }
+ walk(tree.rootNode); return { nodes, edges, diagnostics, bindingReferences };
 }
 
-// ── Python Extraction ─────────────────────────────────────────────────────────
-
-function extractPython(filePath: string, source: string, _root: string, tree: Parser.Tree): ExtractionResult {
-  const nodes: GraphNode[] = [];
-  const edges: GraphEdge[] = [];
-  const seenIds = new Set<string>();
-  const fileNodeId = nodeId(filePath, "file");
-  nodes.push({ id: fileNodeId, label: filePath, type: "file", sourceFile: filePath });
-  seenIds.add(fileNodeId);
-
-  function addNode(name: string, type: string, node: Parser.SyntaxNode): string {
-    const id = nodeId(filePath, name);
-    if (seenIds.has(id)) return id;
-    seenIds.add(id);
-    const loc = `L${node.startPosition.row + 1}`;
-    // Extract docstring
-    let desc: string | undefined;
-    const body = node.childForFieldName?.("body");
-    if (body && body.firstChild?.type === "expression_statement") {
-      const es = body.firstChild.firstChild;
-      if (es?.type === "string" && (es.text.startsWith('"""') || es.text.startsWith("'''"))) {
-        desc = es.text.replace(/^["']{3}|["']{3}$/g, "").replace(/\s+/g, " ").trim().slice(0, 200);
-      }
-    }
-    nodes.push({ id, label: name, type, sourceFile: filePath, sourceLocation: loc, description: desc });
-    edges.push({ source: fileNodeId, target: id, relation: "contains", confidence: "EXTRACTED" });
-    return id;
+function extractCSharp(file: string, tree: Parser.Tree): ExtractionResult {
+ const nodes: GraphNode[] = [makeFileNode(file)]; const edges: GraphEdge[] = []; const diagnostics: ExtractionDiagnostic[] = [];
+ const fileId = fileIdFor(file); const bindingReferences: BindingReference[] = [];
+ const addEdge = (source: string, target: string, relation: GraphEdge["relation"], confidence: GraphEdge["confidence"]) => { if (!edges.some(e => e.source === source && e.target === target && e.relation === relation)) edges.push({ source, target, relation, confidence }); };
+ const projectId = (kind: string, name: string) => `csharp:${kind}:${name}`;
+ function addSharedNode(name: string, type: string, syntax: Parser.SyntaxNode, parent: string, kind: string): string {
+  const id = projectId(kind, name);
+  if (!nodes.some(n => n.id === id)) nodes.push({ id, label: name, type, sourceFile: file, sourceLocation: loc(syntax) });
+  addEdge(parent, id, "contains", "EXTRACTED"); return id;
+ }
+ function addCalls(node: Parser.SyntaxNode, source: string, scope: string, ownerLabel: string): void {
+  function visit(current: Parser.SyntaxNode, activeSource: string, activeLabel: string, top: boolean): void {
+   if (!top && ["method_declaration", "constructor_declaration"].includes(current.type)) return;
+   if (!top && ["local_function_statement", "anonymous_method_expression", "lambda_expression"].includes(current.type)) {
+    const nestedName = current.type === "local_function_statement" ? current.childForFieldName?.("name")?.text ?? "local" : current.type === "lambda_expression" ? "lambda" : "anonymous";
+    const label = `${activeLabel}.${nestedName}@${loc(current)}`;
+    const nestedId = addSimpleNode(file, nodes, edges, label, "function", current, activeSource, `${label}@${locKey(current)}`);
+    for (const child of current.namedChildren) visit(child, nestedId, label, false);
+    return;
+   }
+   if (current.type === "invocation_expression") { const target = current.childForFieldName?.("function")?.text; if (target) bindingReferences.push({ file, source: activeSource, kind: "call", target, scope }); }
+   for (const child of current.namedChildren) visit(child, activeSource, activeLabel, false);
   }
-
-  function walk(node: Parser.SyntaxNode): void {
-    const t = node.type;
-
-    if (t === "function_definition") {
-      const name = node.childForFieldName?.("name")?.text ?? "anonymous";
-      const id = addNode(name, "function", node);
-      for (const call of node.descendantsOfType("call")) {
-        const callee = call.childForFieldName?.("function");
-        let callName: string | null = null;
-        if (callee) {
-          if (callee.type === "attribute") {
-            callName = callee.text;
-          } else {
-            callName = callee.text;
-          }
-        }
-        if (callName) {
-          edges.push({ source: id, target: nodeId(filePath, callName), relation: "calls", confidence: "INFERRED", confidenceScore: 0.85 });
-        }
-      }
-      return;
-    }
-
-    if (t === "class_definition") {
-      const name = node.childForFieldName?.("name")?.text ?? "AnonymousClass";
-      const id = addNode(name, "class", node);
-      // Inheritance
-      for (const base of node.children) {
-        if (base.type === "argument_list") {
-          for (const arg of base.descendantsOfType("identifier")) {
-            edges.push({ source: id, target: nodeId(filePath, arg.text), relation: "inherits", confidence: "EXTRACTED" });
-          }
-        }
-      }
-      return;
-    }
-
-    // Decorated functions/classes
-    if (t === "decorated_definition") {
-      const def = node.childForFieldName?.("definition");
-      if (def) {
-        const defType = def.type;
-        if (defType === "function_definition") {
-          const name = def.childForFieldName?.("name")?.text ?? "anonymous";
-          const id = addNode(name, "function", node);
-          const decorator = node.firstChild;
-          if (decorator?.type === "decorator") {
-            const decName = decorator.childForFieldName?.("name")?.text;
-            if (decName) edges.push({ source: id, target: nodeId(filePath, decName), relation: "references", confidence: "EXTRACTED" });
-          }
-          return;
-        }
-        if (defType === "class_definition") {
-          const name = def.childForFieldName?.("name")?.text ?? "AnonymousClass";
-          addNode(name, "class", node);
-          return;
-        }
-      }
-    }
-
-    if (t === "import_statement" || t === "import_from_statement") {
-      const mod = node.childForFieldName?.("name") ?? node.childForFieldName?.("module_name");
-      if (mod) {
-        const modName = mod.text;
-        // Add import edge (could be external, but still track it)
-        edges.push({ source: fileNodeId, target: nodeId(filePath, modName), relation: "imports", confidence: "EXTRACTED" });
-      }
-      return;
-    }
-
-    for (const child of node.children) walk(child);
+  visit(node, source, ownerLabel, true);
+ }
+ function walk(node: Parser.SyntaxNode, parent: string, scope: string): void {
+  const unsupportedCallableTypes: Record<string, string> = { destructor_declaration: "destructor", operator_declaration: "operator", conversion_operator_declaration: "conversion operator", indexer_declaration: "indexer", accessor_declaration: "accessor" };
+  const unsupportedCallable = unsupportedCallableTypes[node.type];
+  if (unsupportedCallable) {
+   if (node.descendantsOfType("invocation_expression").length) diagnostics.push({ file, reason: "unsupported_callable", message: `Unsupported C# callable form (${unsupportedCallable}) at ${loc(node)}: calls inside it are not attributed to a callable owner.` });
+   return;
   }
-
-  walk(tree.rootNode);
-  return { nodes, edges };
+  if (node.type === "compilation_unit") { let activeParent = parent, activeScope = scope; for (const child of node.namedChildren) { if (child.type === "file_scoped_namespace_declaration") { const name = child.childForFieldName?.("name")?.text ?? ""; activeParent = name ? addSharedNode(name, "namespace", child, parent, "namespace") : parent; activeScope = name; for (const nested of child.namedChildren) if (nested.type !== "identifier") walk(nested, activeParent, activeScope); } else walk(child, activeParent, activeScope); } return; }
+  const name = node.childForFieldName?.("name")?.text ?? node.descendantsOfType("identifier")[0]?.text ?? "anonymous";
+  if (node.type === "namespace_declaration") { const ns = node.childForFieldName?.("name")?.text ?? name; const id = addSharedNode(ns, "namespace", node, parent, "namespace"); for (const child of node.namedChildren) walk(child, id, ns); return; }
+  if (node.type === "attribute") { addSimpleNode(file, nodes, edges, `${scope}.${node.childForFieldName?.("name")?.text ?? name}@${loc(node)}`, "attribute", node, parent); return; }
+  if (node.type === "global_statement") { const label = `top-level@${loc(node)}`; const id = addSimpleNode(file, nodes, edges, label, "top-level-statement", node, parent, `${label}@${locKey(node)}`); addCalls(node, id, scope, label); return; }
+  const kinds: Record<string, string> = { class_declaration: "class", struct_declaration: "struct", interface_declaration: "interface", enum_declaration: "enum", record_declaration: "record", delegate_declaration: "delegate" };
+  if (kinds[node.type]) { const qname = scope ? `${scope}.${name}` : name; const id = addSharedNode(qname, kinds[node.type], node, parent, "type"); const bases = node.namedChildren.find(child => child.type === "base_list"); for (const base of bases?.namedChildren ?? []) bindingReferences.push({ file, source: id, kind: "base", target: base.text.replace(/<.*$/, "").trim(), scope }); for (const child of node.namedChildren) walk(child, id, qname); return; }
+  const members: Record<string, string> = { method_declaration: "method", constructor_declaration: "constructor", property_declaration: "property", event_declaration: "event", event_field_declaration: "event", field_declaration: "field" };
+  if (members[node.type]) { const member = node.type === "event_field_declaration" ? node.descendantsOfType("variable_declarator")[0]?.childForFieldName?.("name")?.text ?? name : name; const label = scope ? `${scope}.${member}` : member; const uniqueLabel = `${label}@${locKey(node)}`; const id = addSimpleNode(file, nodes, edges, label, members[node.type], node, parent, uniqueLabel); if (["method_declaration", "constructor_declaration"].includes(node.type)) addCalls(node, id, scope, label); else if (["property_declaration", "event_declaration"].includes(node.type) && node.descendantsOfType("invocation_expression").length) diagnostics.push({ file, reason: "unsupported_callable", message: `Unsupported C# callable form (${node.type === "property_declaration" ? "property/indexer accessor" : "event accessor"}) at ${loc(node)}: calls inside it are not attributed to a callable owner.` }); else if (["field_declaration", "event_field_declaration"].includes(node.type)) for (const callback of [...node.descendantsOfType("lambda_expression"), ...node.descendantsOfType("anonymous_method_expression")]) diagnostics.push({ file, reason: "unsupported_callable", message: `Unsupported C# callable form (field initializer callback) at ${loc(callback)}: calls inside it are not attributed to a callable owner.` }); return; }
+  for (const child of node.namedChildren) walk(child, parent, scope);
+ }
+ walk(tree.rootNode, fileId, "");
+ for (const directive of tree.rootNode.descendantsOfType("using_directive")) {
+  const match = /^\s*using\s+(static\s+)?(?:(\w+)\s*=\s*)?([\w.]+)/.exec(directive.text);
+  const imported = match?.[3] ?? directive.childForFieldName?.("name")?.text ?? "";
+  if (imported) bindingReferences.push({ file, source: fileId, kind: "import", target: imported, scope: "", ...(match?.[2] ? { alias: match[2] } : {}), ...(match?.[1] ? { staticImport: true } : {}) });
+ }
+ return { nodes, edges, diagnostics, bindingReferences };
 }
 
-// ── Go Extraction ─────────────────────────────────────────────────────────────
-
-function extractGo(filePath: string, source: string, _root: string, tree: Parser.Tree): ExtractionResult {
-  const nodes: GraphNode[] = [];
-  const edges: GraphEdge[] = [];
-  const seenIds = new Set<string>();
-  const fileNodeId = nodeId(filePath, "file");
-  nodes.push({ id: fileNodeId, label: filePath, type: "file", sourceFile: filePath });
-  seenIds.add(fileNodeId);
-
-  function addNode(name: string, type: string, node: Parser.SyntaxNode): string {
-    const id = nodeId(filePath, name);
-    if (seenIds.has(id)) return id;
-    seenIds.add(id);
-    nodes.push({ id, label: name, type, sourceFile: filePath, sourceLocation: `L${node.startPosition.row + 1}` });
-    edges.push({ source: fileNodeId, target: id, relation: "contains", confidence: "EXTRACTED" });
-    return id;
-  }
-
-  function walk(node: Parser.SyntaxNode): void {
-    const t = node.type;
-
-    if (t === "function_declaration") {
-      const name = node.childForFieldName?.("name")?.text ?? "anonymous";
-      const id = addNode(name, "function", node);
-      for (const call of node.descendantsOfType("call_expression")) {
-        const callee = call.childForFieldName?.("function");
-        if (callee) edges.push({ source: id, target: nodeId(filePath, callee.text), relation: "calls", confidence: "INFERRED", confidenceScore: 0.85 });
-      }
-      return;
-    }
-
-    if (t === "type_declaration") {
-      for (const spec of node.descendantsOfType("type_spec")) {
-        const name = spec.childForFieldName?.("name")?.text;
-        if (name) addNode(name, spec.children.some(c => c.type === "struct_type") ? "struct" : "type", spec);
-      }
-      return;
-    }
-
-    if (t === "method_declaration") {
-      const name = node.childForFieldName?.("name")?.text ?? "anonymous";
-      const receiver = node.childForFieldName?.("receiver");
-      if (receiver) {
-        const recvType = receiver.descendantsOfType("type_identifier")[0]?.text ?? "";
-        addNode(`${recvType}.${name}`, "method", node);
-      } else {
-        addNode(name, "method", node);
-      }
-      return;
-    }
-
-    if (t === "import_declaration") {
-      for (const spec of node.descendantsOfType("import_spec")) {
-        const pkg = spec.childForFieldName?.("name")?.text;
-        if (pkg) edges.push({ source: fileNodeId, target: nodeId(filePath, pkg), relation: "imports", confidence: "EXTRACTED" });
-      }
-      return;
-    }
-
-    for (const child of node.children) walk(child);
-  }
-
-  walk(tree.rootNode);
-  return { nodes, edges };
+function extractJson(file: string, source: string): ExtractionResult {
+ const nodes: GraphNode[] = [makeFileNode(file)]; const edges: GraphEdge[] = []; const diagnostics: ExtractionDiagnostic[] = [];
+ try { const value = JSON.parse(source); if (value && typeof value === "object" && !Array.isArray(value)) { const keys = Object.keys(value); for (const key of keys.slice(0, MAX_JSON_KEYS)) { const id = nodeId(file, key); nodes.push({ id, label: key, type: "field", sourceFile: file }); edges.push({ source: fileIdFor(file), target: id, relation: "contains", confidence: "EXTRACTED" }); } if (keys.length > MAX_JSON_KEYS) diagnostics.push({ file, reason: "truncated_json", message: `Only the first ${MAX_JSON_KEYS} top-level JSON keys are indexed.` }); } }
+ catch (error) { diagnostics.push({ file, reason: "parser_failed", message: `Invalid JSON: ${String(error)}` }); }
+ return { nodes, edges, diagnostics };
 }
 
-// ── Bash Extraction ───────────────────────────────────────────────────────────
-
-function extractBash(filePath: string, _source: string, _root: string): ExtractionResult {
-  const nodes: GraphNode[] = [];
-  const edges: GraphEdge[] = [];
-  const seenIds = new Set<string>();
-  const fileNodeId = nodeId(filePath, "file");
-  nodes.push({ id: fileNodeId, label: filePath, type: "file", sourceFile: filePath });
-  seenIds.add(fileNodeId);
-  // Basic function detection via regex fallback (tree-sitter-bash grammar can be finicky)
-  // For now: extract function names from the full source
-  const funcRe = /^(?:function\s+)?(\w+)\s*\(\s*\)/gm;
-  let match: RegExpExecArray | null;
-  while ((match = funcRe.exec(_source)) !== null) {
-    const name = match[1];
-    const line = _source.slice(0, match.index).split("\n").length;
-    const id = nodeId(filePath, name);
-    if (!seenIds.has(id)) {
-      seenIds.add(id);
-      nodes.push({ id, label: name, type: "function", sourceFile: filePath, sourceLocation: `L${line}` });
-      edges.push({ source: fileNodeId, target: id, relation: "contains", confidence: "EXTRACTED" });
-    }
-  }
-  return { nodes, edges };
+function extractGeneric(file: string, tree: Parser.Tree): ExtractionResult {
+ const nodes: GraphNode[] = [makeFileNode(file)]; const edges: GraphEdge[] = [];
+ function visit(node: Parser.SyntaxNode, owner = fileIdFor(file), scope = ""): void {
+  const name = node.childForFieldName?.("name")?.text ?? node.childForFieldName?.("declarator")?.text;
+  const classes = ["class_declaration", "class_definition", "struct_item", "interface_declaration", "trait_item", "object_definition", "enum_item", "enum_declaration", "type_declaration"];
+  const funcs = ["function_declaration", "function_definition", "method_declaration", "method_definition", "function_item", "function_definition", "constructor_declaration"];
+  let nextOwner = owner, nextScope = scope;
+  if (name && classes.includes(node.type)) { const label = scope ? `${scope}.${name}` : name; nextOwner = addSimpleNode(file, nodes, edges, label, node.type.includes("interface") ? "interface" : "class", node); nextScope = label; }
+  else if (name && funcs.includes(node.type)) { const label = scope ? `${scope}.${name}` : name; nextOwner = addSimpleNode(file, nodes, edges, label, "function", node); callExpressions(node, nextOwner, file, edges); }
+  if (["import_declaration", "use_declaration", "import_statement"].includes(node.type)) edges.push({ source: fileIdFor(file), target: nodeId(file, node.text.slice(0, 80)), relation: "imports", confidence: "EXTRACTED" });
+  for (const child of node.namedChildren) visit(child, nextOwner, nextScope);
+ }
+ visit(tree.rootNode);
+ return { nodes, edges };
 }
 
-// ── JSON Extraction ───────────────────────────────────────────────────────────
-
-function extractJson(filePath: string, source: string, _root: string): ExtractionResult {
-  const nodes: GraphNode[] = [];
-  const edges: GraphEdge[] = [];
-  const fileNodeId = nodeId(filePath, "file");
-  nodes.push({ id: fileNodeId, label: filePath, type: "file", sourceFile: filePath });
-  // Add top-level keys as nodes (useful for package.json, tsconfig, etc.)
-  try {
-    const obj = JSON.parse(source);
-    if (typeof obj === "object" && obj !== null && !Array.isArray(obj)) {
-      for (const key of Object.keys(obj).slice(0, 20)) {
-        const id = nodeId(filePath, key);
-        nodes.push({ id, label: key, type: "field", sourceFile: filePath });
-        edges.push({ source: fileNodeId, target: id, relation: "contains", confidence: "EXTRACTED" });
-      }
-    }
-  } catch { /* not valid JSON, skip */ }
-  return { nodes, edges };
+function extractFile(file: string, source: string, tree?: Parser.Tree): ExtractionResult {
+ const grammar = pickGrammar(file); if (!grammar) return { nodes: [], edges: [], diagnostics: [{ file, reason: "unsupported", message: "No tree-sitter grammar is registered." }] };
+ try { tree ??= (parser.setLanguage(grammar), parser.parse(source)); } catch (error) { return { nodes: [], edges: [], diagnostics: [{ file, reason: "parser_failed", message: String(error) }] }; }
+ const lang = CODE_EXTENSIONS[file.slice(file.lastIndexOf("."))] ?? "unknown";
+ if (["javascript", "typescript", "tsx"].includes(lang)) return extractTsJs(file, tree);
+ if (lang === "csharp") return extractCSharp(file, tree);
+ if (lang === "json") return extractJson(file, source);
+ return extractGeneric(file, tree);
 }
 
-// ── Generic extractor (Java, C++, Rust, Ruby, Kotlin, Scala) ───────────────
-
-/** Node types that represent named definitions across languages */
-const CALL_EXPR_TYPES = new Set(["call_expression", "method_invocation", "call"]);
-
-function extractGeneric(filePath: string, source: string, tree: Parser.Tree): ExtractionResult {
-  const nodes: GraphNode[] = [];
-  const edges: GraphEdge[] = [];
-  const seenIds = new Set<string>();
-  const fileNodeId = nodeId(filePath, "file");
-  nodes.push({ id: fileNodeId, label: filePath, type: "file", sourceFile: filePath });
-  seenIds.add(fileNodeId);
-
-  function addNode(name: string, type: string, node: Parser.SyntaxNode): string {
-    const id = nodeId(filePath, name);
-    if (seenIds.has(id)) return id;
-    seenIds.add(id);
-    nodes.push({ id, label: name, type, sourceFile: filePath, sourceLocation: `L${node.startPosition.row + 1}` });
-    edges.push({ source: fileNodeId, target: id, relation: "contains", confidence: "EXTRACTED" });
-    return id;
-  }
-
-  function walk(n: Parser.SyntaxNode): void {
-    const t = n.type;
-
-    // Named function/method
-    if (t === "function_declaration" || t === "method_declaration" || t === "function_definition" || t === "constructor_declaration") {
-      const name = n.childForFieldName?.("name")?.text ?? n.descendantsOfType("identifier")[0]?.text ?? "anonymous";
-      const id = addNode(name, "function", n);
-      // Find call expressions within this function
-      for (const ct of CALL_EXPR_TYPES) {
-        for (const call of n.descendantsOfType(ct)) {
-          const callee = call.firstChild;
-          if (callee && callee.type !== "(" && callee.type !== "{") {
-            edges.push({ source: id, target: nodeId(filePath, callee.text), relation: "calls", confidence: "INFERRED", confidenceScore: 0.85 });
-          }
-        }
-      }
-      // Continue walking to find nested declarations
-    }
-
-    // Class / struct / interface / trait / object / enum
-    else if (t === "class_declaration" || t === "class_definition" || t === "struct_item" ||
-        t === "interface_declaration" || t === "trait_item" || t === "object_definition" ||
-        t === "enum_item" || t === "enum_declaration") {
-      const name = n.childForFieldName?.("name")?.text ?? n.firstChild?.text ?? "Anonymous";
-      const kind = t.includes("interface") ? "interface" : t.includes("struct") ? "struct" :
-                   t.includes("enum") ? "enum" : t.includes("trait") ? "trait" :
-                   t.includes("object") ? "object" : "class";
-      const id = addNode(name, kind, n);
-
-      // Inheritance / extends / implements / superclass
-      const INHERIT_TYPES = new Set(["superclass", "super_interfaces", "base_class_clause",
-        "trait_bounds", "template", "extends_clause", "implements_clause"]);
-      for (const child of n.children) {
-        if (INHERIT_TYPES.has(child.type) || child.type.includes("heritage")) {
-          const ID_TYPES = ["identifier", "type_identifier", "scoped_identifier", "scoped_type_identifier", "generic_type"];
-          for (const idt of ID_TYPES) {
-            for (const ref of child.descendantsOfType(idt)) {
-              edges.push({ source: id, target: nodeId(filePath, ref.text), relation: "inherits", confidence: "EXTRACTED" });
-            }
-          }
-        }
-      }
-      // Continue walking to find nested methods/classes
-    }
-
-    // Import/use/mod declarations
-    else if (t === "use_declaration" || t === "import_declaration" || t === "mod_item") {
-      const ID_TYPES = ["identifier", "scoped_identifier", "scoped_type_identifier"];
-      for (const idt of ID_TYPES) {
-        for (const nameNode of n.descendantsOfType(idt)) {
-          const txt = nameNode.text;
-          if (txt !== "use" && txt !== "import" && txt !== "mod" && txt !== "pub" && txt !== "crate") {
-            edges.push({ source: fileNodeId, target: nodeId(filePath, txt), relation: "imports", confidence: "EXTRACTED" });
-          }
-        }
-      }
-      return;
-    }
-
-    for (const child of n.children) walk(child);
-  }
-
-  walk(tree.rootNode);
-  return { nodes, edges };
+/** Resolve a relative import path to an existing supported source file. */
+export function resolveModulePath(fromFile: string, modPath: string, root: string): string | null {
+ if (!modPath.startsWith(".")) return null;
+ const dir = posix.dirname(fromFile.replace(/\\/g, "/"));
+ const base = posix.join(dir, modPath.replace(/\\/g, "/"));
+ if (base === ".." || base.startsWith("../") || posix.isAbsolute(base)) return null;
+ if (/\.(ts|tsx|js|jsx|mts|mjs|py|go|cs)$/.test(base) && existsSync(join(root, base))) return base;
+ for (const ext of [".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".py", ".go", ".cs"]) if (existsSync(join(root, base + ext))) return base + ext;
+ for (const ext of [".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs"]) if (existsSync(join(root, `${base}/index${ext}`))) return `${base}/index${ext}`;
+ return null;
 }
 
-// ── Dispatch ──────────────────────────────────────────────────────────────────
-
-function extractFile(filePath: string, root: string): ExtractionResult {
-  const absPath = resolve(root, filePath);
-  const grammar = pickGrammar(filePath);
-  if (!grammar) return { nodes: [], edges: [] };
-
-  // Skip files larger than 1MB (e.g. package-lock.json, large data files)
-  try {
-    const stats = statSync(absPath);
-    if (stats.size > 1_000_000) return { nodes: [], edges: [] };
-  } catch {
-    return { nodes: [], edges: [] };
+// Resolve local functions by containment, not a suffix search across unrelated scopes.
+function callableLookup(nodes: Map<string, GraphNode>, edges: GraphEdge[]) {
+ const parents = new Map<string, string>();
+ const functions = new Map<string, Map<string, GraphNode[]>>();
+ for (const edge of edges) {
+  if (edge.relation !== "contains") continue;
+  const child = nodes.get(edge.target);
+  if (!child || !["function", "method", "constructor"].includes(child.type)) continue;
+  parents.set(child.id, edge.source);
+  if (child.type !== "function") continue;
+  const name = child.label.slice(child.label.lastIndexOf(".") + 1).replace(/@L\d+$/, "");
+  const scope = functions.get(edge.source) ?? new Map<string, GraphNode[]>();
+  scope.set(name, [...(scope.get(name) ?? []), child]);
+  functions.set(edge.source, scope);
+ }
+ return (source: string, name: string): GraphNode[] => {
+  const visited = new Set<string>();
+  for (let id: string | undefined = source; id && !visited.has(id); id = parents.get(id)) {
+   visited.add(id);
+   const matches = functions.get(id)?.get(name);
+   if (matches) return matches;
   }
-
-  const source = readFileSync(absPath, "utf-8");
-
-  let tree: Parser.Tree;
-  try {
-    parser.setLanguage(grammar);
-    tree = parser.parse(source);
-  } catch {
-    // Tree-sitter parse error (corrupt file, unsupported syntax, etc.)
-    return { nodes: [], edges: [] };
-  }
-
-  const lang = CODE_EXTENSIONS[filePath.slice(filePath.lastIndexOf("."))] ?? "unknown";
-
-  switch (lang) {
-    case "javascript":
-    case "typescript":
-    case "tsx":
-      return extractJS_TS(filePath, source, root, tree);
-    case "python":
-      return extractPython(filePath, source, root, tree);
-    case "go":
-      return extractGo(filePath, source, root, tree);
-    case "bash":
-      return extractBash(filePath, source, root);
-    case "json":
-      return extractJson(filePath, source, root);
-    case "java":
-    case "rust":
-    case "cpp":
-    case "ruby":
-    case "kotlin":
-    case "scala":
-      return extractGeneric(filePath, source, tree);
-    default:
-      return { nodes: [], edges: [] };
-  }
+  return [];
+ };
 }
 
-// ── Public API ────────────────────────────────────────────────────────────────
-
-/**
- * Resolve a relative module path to an actual file.
- * @param fromFile The importing file (relative to root)
- * @param modPath The import path (e.g. "./auth")
- * @param root Project root for absolute file existence checks
- */
-function resolveModulePath(fromFile: string, modPath: string, root: string): string | null {
-  if (!modPath.startsWith(".")) return null;
-
-  // Normalize the base directory of the importing file
-  const fromDir = fromFile.includes("/") ? fromFile.slice(0, fromFile.lastIndexOf("/")) : ".";
-  // Join and clean: "src" + "./auth.ts" → "src/auth.ts"
-  let resolved = fromDir === "." ? modPath.replace(/^\.\//, "") : `${fromDir}/${modPath.replace(/^\.\//, "")}`;
-  // Normalize
-  resolved = resolved.replace(/\/\.\//g, "/");
-
-  // If the path already has a known extension, check directly
-  const hasExt = /\.(ts|tsx|js|jsx|mts|mjs|py|go)$/.test(resolved);
-  if (hasExt && existsSync(join(root, resolved))) return resolved;
-
-  // Try known extensions
-  const exts = [".ts", ".js", ".tsx", ".jsx", ".mts", ".mjs", ".py", ".go"];
-  for (const ext of exts) {
-    if (existsSync(join(root, resolved + ext))) return resolved + ext;
+function bindProjectLocalCalls(root: string, nodes: GraphNode[], edges: GraphEdge[], references: BindingReference[]): ExtractionDiagnostic[] {
+ const byId = new Map(nodes.map(node => [node.id, node])); const bindings = new Map<string, Map<string, string>>(); const diagnostics: ExtractionDiagnostic[] = [];
+ const localFunctions = callableLookup(byId, edges);
+ const symbolsByFile = new Map<string, GraphNode[]>();
+ for (const node of nodes) {
+  if (node.type === "file") continue;
+  const path = node.sourceFile.replace(/\\/g, "/");
+  const symbols = symbolsByFile.get(path) ?? [];
+  symbols.push(node);
+  symbolsByFile.set(path, symbols);
+ }
+ const defaultExports = new Map(references.filter(ref => ref.kind === "default_export").map(ref => [ref.source, ref.target]));
+ const csharpReferences = references.filter(ref => ref.file.endsWith(".cs"));
+ const modules = new Map<string, string | null>();
+ for (const ref of references) {
+  if (ref.kind !== "import" || ref.file.endsWith(".cs")) continue;
+  const key = `${ref.file}\0${ref.target}`;
+  if (!modules.has(key)) modules.set(key, resolveModulePath(ref.file, ref.target, root));
+  const path = modules.get(key);
+  if (!path || !byId.has(fileIdFor(path))) continue;
+  if (!ref.importedName) {
+   edges.push({ source: ref.source, target: fileIdFor(path), relation: "imports", confidence: "EXTRACTED" });
+   continue;
   }
-  for (const ext of exts) {
-    if (existsSync(join(root, `${resolved}/index${ext}`))) return `${resolved}/index${ext}`;
+  if (!ref.alias) continue;
+  const fileBindings = bindings.get(ref.file) ?? new Map<string, string>();
+  bindings.set(ref.file, fileBindings);
+  if (ref.importedName === "*") {
+   fileBindings.set(`${ref.alias}.*`, path);
+   continue;
   }
-  return null;
+  const name = ref.importedName === "default" ? defaultExports.get(fileIdFor(path)) : ref.importedName;
+  if (!name) continue;
+  const matches = symbolsByFile.get(path)?.filter(node => node.label === name || node.label.endsWith(`.${name}`));
+  if (matches?.length === 1 && matches[0].label === name) {
+   fileBindings.set(ref.alias, matches[0].id);
+   edges.push({ source: ref.source, target: matches[0].id, relation: "imports", confidence: "INFERRED" });
+  }
+ }
+ for (const edge of edges) {
+  if (edge.relation !== "calls") continue;
+  const sourceNode = byId.get(edge.source);
+  if (!sourceNode) continue;
+  const sourceFile = sourceNode.sourceFile;
+  const tail = edge.target.slice(nodeId(sourceFile, "").length);
+  const locals = localFunctions(sourceNode.id, tail);
+  let targetId = locals.length === 1 ? locals[0].id : undefined;
+  if (!locals.length) {
+   const imports = bindings.get(sourceFile);
+   targetId = imports?.get(tail);
+   const [receiver, member, extra] = tail.split(".");
+   const module = imports?.get(`${receiver}.*`);
+   if (module && member && !extra) {
+    const matches = symbolsByFile.get(module)?.filter(node => node.label === member || node.label.endsWith(`.${member}`));
+    if (matches?.length === 1 && matches[0].label === member) targetId = matches[0].id;
+   } else if (sourceNode.type === "method" && receiver === "this" && member && !extra) {
+    const className = sourceNode.label.slice(0, sourceNode.label.lastIndexOf("."));
+    const matches = symbolsByFile.get(sourceFile.replace(/\\/g, "/"))?.filter(node => node.type === "method" && node.label === `${className}.${member}`);
+    if (matches?.length === 1) targetId = matches[0].id;
+   } else if (!targetId && byId.has(edge.target)) targetId = edge.target;
+  }
+  if (targetId) edge.target = targetId;
+  else {
+   diagnostics.push({ file: sourceFile, reason: "unresolved_reference", message: `Call target ${tail} was not resolved unambiguously.` });
+   // Do not leave a coincidentally valid global endpoint on ambiguous local calls.
+   if (locals.length > 1) edge.target = "";
+  }
+ }
+ diagnostics.push(...bindCSharpProjectReferences(nodes, edges, csharpReferences, localFunctions));
+ return diagnostics;
 }
 
-/**
- * Extract entities from code files with caching.
- * @param root Project root
- * @param files Relative file paths
- * @param cacheDir Cache directory (null = no cache)
- * @param force Ignore cache
- */
-export function extract(
-  root: string,
-  files: string[],
-  cacheDir?: string,
-  force?: boolean,
-  onProgress?: (done: number) => void,
-): ExtractionResult & { cached: number; extracted: number } {
-  const cache = cacheDir ? loadCache(cacheDir) : new Map<string, CacheEntry>();
-  const allNodes: GraphNode[] = [];
-  const allEdges: GraphEdge[] = [];
-  const seenIds = new Set<string>();
-  let cached = 0;
-  let extracted = 0;
+function bindCSharpProjectReferences(nodes: GraphNode[], edges: GraphEdge[], references: BindingReference[], localFunctions: ReturnType<typeof callableLookup>): ExtractionDiagnostic[] {
+ const diagnostics: ExtractionDiagnostic[] = []; const namespaces = nodes.filter(node => node.type === "namespace");
+ const types = nodes.filter(node => node.sourceFile.endsWith(".cs") && ["class", "struct", "interface", "record"].includes(node.type)); const methods = nodes.filter(node => node.type === "method" && node.sourceFile.endsWith(".cs"));
 
-  for (const file of files) {
-    const abs = resolve(root, file);
-    if (!existsSync(abs)) continue;
-
-    const hash = fileHash(abs);
-
-    if (!force && cache.has(file) && cache.get(file)!.hash === hash) {
-      const entry = cache.get(file)!;
-      for (const n of entry.nodes) {
-        if (!seenIds.has(n.id)) { seenIds.add(n.id); allNodes.push(n); }
-      }
-      allEdges.push(...entry.edges);
-      cached++;
-      continue;
-    }
-
-    const result = extractFile(file, root);
-    for (const n of result.nodes) {
-      if (!seenIds.has(n.id)) { seenIds.add(n.id); allNodes.push(n); }
-    }
-    allEdges.push(...result.edges);
-    cache.set(file, { hash, nodes: result.nodes, edges: result.edges });
-    extracted++;
-    onProgress?.(cached + extracted);
+ const aliasesByFile = new Map<string, Map<string, BindingReference>>(); const staticImportsByFile = new Map<string, string[]>();
+ const add = (source: string, target: string, relation: GraphEdge["relation"], confidence: GraphEdge["confidence"]) => { if (nodes.some(node => node.id === source) && nodes.some(node => node.id === target) && !edges.some(edge => edge.source === source && edge.target === target && edge.relation === relation)) edges.push({ source, target, relation, confidence }); };
+ const unresolved = (ref: BindingReference, message: string, referenceStatus: "ambiguous" | "external" | "dynamic" | "unknown") => diagnostics.push({ file: ref.file, reason: "unresolved_reference", message, referenceStatus });
+ for (const ref of references.filter(item => item.kind === "import")) {
+  const importTargets = ref.staticImport ? types : ref.alias ? [...namespaces, ...types] : namespaces;
+  const candidates = importTargets.filter(node => node.label === ref.target || node.label.endsWith(`.${ref.target}`));
+  if (candidates.length === 1) { add(ref.source, candidates[0].id, "imports", "EXTRACTED"); if (ref.alias) { const map = aliasesByFile.get(ref.file) ?? new Map(); map.set(ref.alias, { ...ref, target: candidates[0].label }); aliasesByFile.set(ref.file, map); } if (ref.staticImport) staticImportsByFile.set(ref.file, [...(staticImportsByFile.get(ref.file) ?? []), candidates[0].label]); }
+  else unresolved(ref, `using ${ref.alias ? `${ref.alias} = ` : ""}${ref.target}: ${candidates.length ? "ambiguous project namespace/type" : "external or unknown namespace/type"}`, candidates.length ? "ambiguous" : "external");
+ }
+ for (const ref of references.filter(item => item.kind === "base")) {
+  const raw = ref.target.replace(/[?]+$/, ""); const scoped = ref.scope ? `${ref.scope}.${raw}` : raw;
+  let candidates = types.filter(node => node.label === raw || node.label === scoped || node.label.endsWith(`.${raw}`));
+  const scopedCandidates = types.filter(node => node.label === scoped); if (scopedCandidates.length) candidates = scopedCandidates;
+  if (candidates.length === 1) add(ref.source, candidates[0].id, "inherits", "EXTRACTED");
+  else unresolved(ref, `base ${raw}: ${candidates.length ? "ambiguous project type" : "external or unknown type"}`, candidates.length ? "ambiguous" : "external");
+ }
+ for (const ref of references.filter(item => item.kind === "call")) {
+  let target = ref.target.replace(/[?!]+$/, "").replace(/::/g, "."); const aliases = aliasesByFile.get(ref.file);
+  for (const [alias, imported] of aliases ?? []) if (target === alias || target.startsWith(`${alias}.`)) target = `${imported.target}${target.slice(alias.length)}`;
+  const currentType = ref.scope;
+  let candidates: GraphNode[]; let ambiguousTypeQualifier = false;
+  if (target.startsWith("this.")) candidates = methods.filter(node => node.label === `${currentType}.${target.slice(5)}`);
+  else if (target.includes(".")) {
+   const parts = target.split("."); const typeAndMember = parts.slice(-2).join("."); const qualifier = parts.slice(0, -1).join(".");
+   const namespace = ref.scope.split(".").slice(0, -1).join(".");
+   const qualified = namespace && !target.startsWith(`${namespace}.`) ? `${namespace}.${target}` : target;
+   const exact = methods.filter(node => node.label === target); const scoped = methods.filter(node => node.label === qualified);
+   const qualifierTypes = types.filter(node => node.label === qualifier || (parts.length === 2 && node.label.endsWith(`.${qualifier}`)));
+   ambiguousTypeQualifier = !exact.length && !scoped.length && qualifierTypes.length > 1;
+   candidates = exact.length ? exact : scoped.length ? scoped : qualifierTypes.length === 1 ? methods.filter(node => node.label.endsWith(`.${typeAndMember}`)) : [];
+  } else {
+   candidates = localFunctions(ref.source, target);
+   if (!candidates.length) {
+    candidates = methods.filter(node => node.label === `${currentType}.${target}`);
+    for (const importedType of staticImportsByFile.get(ref.file) ?? []) candidates.push(...methods.filter(node => node.label === `${importedType}.${target}`));
+   }
   }
+  const unique = [...new Map(candidates.map(node => [node.id, node])).values()];
+  if (unique.length === 1 && !ambiguousTypeQualifier) add(ref.source, unique[0].id, "calls", "INFERRED");
+  else {
+   const receiver = target.includes(".") && !target.startsWith("this.") ? target.slice(0, target.lastIndexOf(".")) : "";
+   const knownReceiver = types.some(node => node.label === receiver || node.label.endsWith(`.${receiver}`));
+   const status = unique.length > 1 || ambiguousTypeQualifier ? "ambiguous" : target.includes(".") && !knownReceiver ? "dynamic" : /^[A-Z]/.test(target) ? "external" : "unknown";
+   unresolved(ref, `${ref.target}: ${unique.length > 1 || ambiguousTypeQualifier ? "ambiguous overload/target" : status === "external" ? "external target" : status === "dynamic" ? "dynamic receiver" : "unknown target"}`, status);
+  }
+ }
+ return diagnostics;
+}
 
-  if (cacheDir) saveCache(cacheDir, cache);
-
-  return { nodes: allNodes, edges: allEdges, cached, extracted };
+export type CachedExtractionResult = ExtractionResult & { cached: number; extracted: number; skippedFiles: number; diagnostics: ExtractionDiagnostic[] };
+// Both entry points drive the same pass. Yield after each file for progress and
+// cancellation, but read, prune and write the cache only once per project.
+function* runExtraction(root: string, files: string[], cacheDir?: string, force = false): Generator<number, CachedExtractionResult> {
+ const cache = cacheDir ? loadCache(cacheDir) : new Map<string, CacheEntry>(); const nodes: GraphNode[] = []; const edges: GraphEdge[] = []; const refs: BindingReference[] = []; const ids = new Set<string>(); const diagnostics: ExtractionDiagnostic[] = []; let cached = 0, extracted = 0, skippedFiles = 0;
+ for (let i = 0; i < files.length; i++) {
+  const file = files[i];
+  if (i > 0) yield i;
+  let stat; try { stat = statSync(resolve(root, file)); } catch (error) { diagnostics.push({ file, reason: "unreadable", message: String(error) }); skippedFiles++; cache.delete(file); continue; }
+  if (stat.size > MAX_SOURCE_FILE_SIZE) { diagnostics.push({ file, reason: "oversized", message: `File is ${stat.size} bytes; limit is ${MAX_SOURCE_FILE_SIZE}.` }); skippedFiles++; cache.delete(file); continue; }
+  let bytes: Buffer; try { bytes = readFileSync(resolve(root, file)); } catch (error) { diagnostics.push({ file, reason: "unreadable", message: String(error) }); skippedFiles++; cache.delete(file); continue; }
+  const hash = fileHash(bytes); const entry = cache.get(file);
+  let result: ExtractionResult;
+  if (!force && entry?.version === EXTRACTION_CACHE_VERSION && entry.hash === hash) { result = entry; cached++; }
+  else { result = extractFile(file, bytes.toString("utf8")); cache.set(file, { hash, version: EXTRACTION_CACHE_VERSION, nodes: result.nodes, edges: result.edges, diagnostics: result.diagnostics, bindingReferences: result.bindingReferences }); extracted++; }
+  for (const node of result.nodes) if (!ids.has(node.id)) { ids.add(node.id); nodes.push(node); }
+  refs.push(...(result.bindingReferences ?? [])); edges.push(...result.edges.map(edge => ({ ...edge }))); diagnostics.push(...(result.diagnostics ?? [])); skippedFiles += (result.diagnostics ?? []).filter(diagnostic => diagnostic.reason !== "unsupported_callable" && diagnostic.reason !== "unresolved_reference").length;
+ }
+ if (files.length) yield files.length;
+ diagnostics.push(...bindProjectLocalCalls(root, nodes, edges, refs));
+ if (cacheDir) {
+  const current = new Set(files);
+  for (const key of cache.keys()) if (!current.has(key)) cache.delete(key);
+  saveCache(cacheDir, cache);
+ }
+ return { nodes, edges, cached, extracted, skippedFiles, diagnostics, bindingReferences: refs };
+}
+export function extract(root: string, files: string[], cacheDir?: string, force?: boolean, onProgress?: (done: number) => void): CachedExtractionResult {
+ const pass = runExtraction(root, files, cacheDir, force);
+ while (true) {
+  const step = pass.next();
+  if (step.done) return step.value;
+  onProgress?.(step.value);
+ }
+}
+export async function extractAsync(root: string, files: string[], cacheDir?: string, force?: boolean, onProgress?: (done: number) => void, signal?: AbortSignal): Promise<CachedExtractionResult> {
+ const pass = runExtraction(root, files, cacheDir, force);
+ while (true) {
+  if (signal?.aborted) throw new Error("Mind Place build cancelled.");
+  const step = pass.next();
+  if (step.done) return step.value;
+  onProgress?.(step.value);
+  await new Promise<void>(resume => setImmediate(resume));
+ }
 }
